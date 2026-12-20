@@ -1,19 +1,13 @@
 package com.carya.jm.data.download
 
 import android.content.Context
-import android.graphics.Bitmap
-import android.graphics.Canvas
-import android.graphics.Color
-import android.graphics.pdf.PdfRenderer
 import android.net.Uri
-import android.os.Build
-import android.os.ParcelFileDescriptor
 import android.provider.OpenableColumns
 import com.carya.jm.data.model.Episode
-import com.carya.jm.ui.reader.ImageDescrambler
+import org.json.JSONArray
+import org.json.JSONObject
 import java.io.File
 import java.io.FileOutputStream
-import java.util.zip.ZipInputStream
 
 data class LocalImportResult(
     val ok: Boolean,
@@ -22,226 +16,185 @@ data class LocalImportResult(
 )
 
 /**
- * 本地多格式漫画导入器（CBZ / ZIP / PDF）：
- * - 通过 Android SAF（无需危险存储权限）读取用户选择的本地漫画文件
- * - 严格防护 Zip-Slip 路径穿越与过大单文件风险
- * - 支持自动按子目录分章节导入，并生成本地封面以便在离线书架直接阅读
+ * Mihon 风格零卡顿本地漫画导入器（CBZ / ZIP / PDF）：
+ * - 支持一次选择多个章节文件（例如同时选中 10 个 .cbz 章节，自动按自然顺序编入同一本漫画的可选章节）
+ * - 支持单个包含多章节子目录的 CBZ/ZIP 自动拆分为独立可选章节
+ * - 采用懒加载索引（仅复制原始归档 + 索引 ZIP 中央目录 / PDF 页数 + 提取首图作封面），
+ *   秒级导入且阅读时按需流式解码，彻底消除导入与打开卡顿！
  */
 object LocalComicImporter {
 
-    private const val MAX_IMAGES_PER_IMPORT = 3000
-    private const val MAX_SINGLE_ENTRY_BYTES = 40L * 1024L * 1024L
+    fun importFromUri(context: Context, uri: Uri): LocalImportResult =
+        importUris(context, listOf(uri))
 
-    fun importFromUri(context: Context, uri: Uri): LocalImportResult {
-        val displayName = resolveDisplayName(context, uri)
-        val ext = displayName.substringAfterLast('.', "").lowercase()
-        val title = displayName.substringBeforeLast('.').ifBlank { "本地漫画" }
-        val albumId = "local_${System.currentTimeMillis()}"
-
-        return try {
-            when (ext) {
-                "cbz", "zip" -> importArchive(context, uri, albumId, title)
-                "pdf" -> importPdf(context, uri, albumId, title)
-                else -> {
-                    val mime = context.contentResolver.getType(uri).orEmpty().lowercase()
-                    when {
-                        mime.contains("pdf") -> importPdf(context, uri, albumId, title)
-                        mime.contains("zip") || mime.contains("cbz") || mime.contains("comicbook") ->
-                            importArchive(context, uri, albumId, title)
-                        else -> LocalImportResult(false, error = "暂不支持的文件格式（仅支持 CBZ / ZIP / PDF）")
-                    }
-                }
-            }
-        } catch (e: Exception) {
-            try {
-                DownloadManager.get().getOfflineDir(albumId).deleteRecursively()
-            } catch (_: Exception) {
-            }
-            LocalImportResult(false, error = e.message ?: "导入失败")
-        }
-    }
-
-    private fun importArchive(
+    /**
+     * 导入一个或多个本地文件（CBZ / ZIP / PDF）。
+     * 若传入 [targetAlbumId]，将新文件作为新章节追加到该已有漫画中。
+     */
+    fun importUris(
         context: Context,
-        uri: Uri,
-        albumId: String,
-        title: String,
+        uris: List<Uri>,
+        targetAlbumId: String? = null,
+        onStatus: (String) -> Unit = {},
     ): LocalImportResult {
+        if (uris.isEmpty()) return LocalImportResult(false, error = "未选择任何文件")
+
         val dm = DownloadManager.get()
+        val existingComic = targetAlbumId?.let { dm.getComic(it) }
+        val albumId = existingComic?.albumId ?: "local_${System.currentTimeMillis()}"
         val offlineDir = dm.getOfflineDir(albumId)
 
-        // Group extracted entries by top-level subfolder (or "001" if flat)
-        val chapterFolders = LinkedHashMap<String, String>() // rawFolder -> chapterId
-        val chapterFileCounters = HashMap<String, Int>()
-        var totalImages = 0
-        var firstCoverPath = ""
+        // Resolve names & sort naturally so multi-selected "ch2.cbz" comes before "ch10.cbz"
+        val namedUris = uris
+            .map { uri -> uri to resolveDisplayName(context, uri) }
+            .sortedWith(compareBy(NaturalOrderComparator) { it.second })
 
-        context.contentResolver.openInputStream(uri)?.buffered()?.use { rawIn ->
-            ZipInputStream(rawIn).use { zis ->
-                var entry = zis.nextEntry
-                while (entry != null) {
-                    if (!entry.isDirectory && totalImages < MAX_IMAGES_PER_IMPORT) {
-                        val rawName = entry.name.replace('\\', '/').trimStart('/')
-                        if (!rawName.contains("..") &&
-                            !rawName.startsWith("__MACOSX/") &&
-                            !rawName.substringAfterLast('/').startsWith(".")
-                        ) {
-                            val fileName = rawName.substringAfterLast('/')
-                            val imgExt = fileName.substringAfterLast('.', "").lowercase()
-                            if (imgExt in ImageDescrambler.SUPPORTED_IMAGE_EXTENSIONS) {
-                                val folderKey = if (rawName.contains('/')) {
-                                    rawName.substringBeforeLast('/').substringAfterLast('/')
-                                } else {
-                                    "默认章节"
-                                }
-                                val chapterId = chapterFolders.getOrPut(folderKey) {
-                                    String.format("ch_%03d", chapterFolders.size + 1)
-                                }
-                                val chapterDir = File(offlineDir, chapterId).also { it.mkdirs() }
-                                val seq = (chapterFileCounters[chapterId] ?: 0) + 1
-                                chapterFileCounters[chapterId] = seq
+        val baseTitle = existingComic?.title?.ifBlank { null } ?: run {
+            val firstBase = namedUris.first().second.substringBeforeLast('.').ifBlank { "本地漫画" }
+            if (namedUris.size == 1) firstBase else inferSeriesTitle(namedUris.map { it.second })
+        }
 
-                                val safeFile = sanitizeEntryName(fileName, seq, imgExt)
-                                val outFile = File(chapterDir, safeFile).canonicalFile
-                                val chapterCanonical = chapterDir.canonicalPath + File.separator
-                                if (outFile.path.startsWith(chapterCanonical)) {
-                                    var written = 0L
-                                    FileOutputStream(outFile).use { fos ->
-                                        val buf = ByteArray(16 * 1024)
-                                        while (true) {
-                                            val n = zis.read(buf)
-                                            if (n <= 0) break
-                                            written += n
-                                            if (written > MAX_SINGLE_ENTRY_BYTES) {
-                                                throw IllegalStateException("压缩包内单张图片体积过大")
-                                            }
-                                            fos.write(buf, 0, n)
-                                        }
-                                    }
-                                    if (written > 32L) {
-                                        totalImages++
-                                        if (firstCoverPath.isEmpty()) {
-                                            firstCoverPath = outFile.absolutePath
-                                        }
-                                    } else {
-                                        outFile.delete()
-                                    }
-                                }
+        val addedEpisodes = mutableListOf<Episode>()
+        var nextIndex = (existingComic?.episodes?.size ?: 0) + 1
+        var firstCoverPath = existingComic?.coverUrl.orEmpty()
+        var totalAddedPages = 0
+
+        try {
+            namedUris.forEachIndexed { idx, (uri, displayName) ->
+                onStatus("正在索引 (${idx + 1}/${namedUris.size})：$displayName")
+                val ext = displayName.substringAfterLast('.', "").lowercase()
+                val mime = context.contentResolver.getType(uri).orEmpty().lowercase()
+                val isPdf = ext == "pdf" || mime.contains("pdf")
+                val isZip = ext in setOf("cbz", "zip") ||
+                    mime.contains("zip") || mime.contains("cbz") || mime.contains("comicbook")
+
+                if (!isPdf && !isZip) return@forEachIndexed
+
+                val fileTitle = displayName.substringBeforeLast('.').ifBlank { "章节 $nextIndex" }
+
+                if (isZip) {
+                    val archivesDir = File(offlineDir, "_archives").also { it.mkdirs() }
+                    val localArchive = File(archivesDir, "src_${System.nanoTime()}_${idx}.cbz")
+                    copyUriToFile(context, uri, localArchive)
+
+                    val chapterMap = LocalArchiveReader.inspectZipChapters(localArchive)
+                    if (chapterMap.isEmpty()) {
+                        localArchive.delete()
+                        return@forEachIndexed
+                    }
+
+                    for ((folderTitle, entries) in chapterMap) {
+                        val chId = "ch_${System.currentTimeMillis()}_${nextIndex}"
+                        val chDir = dm.getOfflineChapterDir(albumId, chId)
+                        val manifest = JSONObject().apply {
+                            put("archive", localArchive.absolutePath)
+                            put("entries", JSONArray(entries))
+                        }
+                        File(chDir, DownloadManager.ARCHIVE_MANIFEST_NAME).writeText(manifest.toString())
+
+                        if (firstCoverPath.isBlank() && entries.isNotEmpty()) {
+                            val coverExt = entries.first().substringAfterLast('.', "jpg").lowercase()
+                            val coverFile = File(offlineDir, "cover.$coverExt")
+                            if (LocalArchiveReader.extractZipEntry(localArchive, entries.first(), coverFile)) {
+                                firstCoverPath = coverFile.absolutePath
                             }
                         }
+
+                        val epTitle = if (chapterMap.size == 1) fileTitle else folderTitle
+                        addedEpisodes.add(
+                            Episode(
+                                id = chId,
+                                index = nextIndex.toString(),
+                                title = epTitle,
+                            )
+                        )
+                        totalAddedPages += entries.size
+                        nextIndex++
                     }
-                    zis.closeEntry()
-                    entry = zis.nextEntry
+                } else {
+                    val chId = "ch_${System.currentTimeMillis()}_${nextIndex}"
+                    val chDir = dm.getOfflineChapterDir(albumId, chId)
+                    val localPdf = File(chDir, "source.pdf")
+                    copyUriToFile(context, uri, localPdf)
+
+                    val pageCount = LocalArchiveReader.countPdfPages(localPdf)
+                    if (pageCount <= 0) {
+                        chDir.deleteRecursively()
+                        return@forEachIndexed
+                    }
+
+                    val manifest = JSONObject().apply {
+                        put("pdf", localPdf.absolutePath)
+                        put("page_count", pageCount)
+                    }
+                    File(chDir, DownloadManager.PDF_MANIFEST_NAME).writeText(manifest.toString())
+
+                    if (firstCoverPath.isBlank()) {
+                        val coverFile = File(offlineDir, "cover.webp")
+                        if (LocalArchiveReader.renderPdfPage(localPdf, 0, coverFile, maxWidth = 720)) {
+                            firstCoverPath = coverFile.absolutePath
+                        }
+                    }
+
+                    addedEpisodes.add(
+                        Episode(
+                            id = chId,
+                            index = nextIndex.toString(),
+                            title = fileTitle,
+                        )
+                    )
+                    totalAddedPages += pageCount
+                    nextIndex++
                 }
             }
-        } ?: return LocalImportResult(false, error = "无法读取所选文件")
 
-        if (totalImages == 0) {
-            offlineDir.deleteRecursively()
-            return LocalImportResult(false, error = "压缩包中未发现可阅读的图片文件")
-        }
-
-        val episodes = chapterFolders.entries.mapIndexed { idx, (folderTitle, chapterId) ->
-            Episode(
-                id = chapterId,
-                index = (idx + 1).toString(),
-                title = if (chapterFolders.size == 1 && folderTitle == "默认章节") title else folderTitle,
-            )
-        }
-
-        val comic = DownloadedComic(
-            albumId = albumId,
-            title = title,
-            author = "本地导入 (${episodes.size} 章)",
-            coverUrl = firstCoverPath,
-            episodes = episodes,
-            downloadDate = System.currentTimeMillis(),
-            totalImages = totalImages,
-        )
-        dm.addDownload(comic)
-        return LocalImportResult(true, comic = comic)
-    }
-
-    private fun importPdf(
-        context: Context,
-        uri: Uri,
-        albumId: String,
-        title: String,
-    ): LocalImportResult {
-        val dm = DownloadManager.get()
-        val chapterId = "ch_001"
-        val chapterDir = dm.getOfflineChapterDir(albumId, chapterId)
-
-        val tmpPdf = File(context.cacheDir, "import_$albumId.pdf")
-        try {
-            context.contentResolver.openInputStream(uri)?.use { input ->
-                FileOutputStream(tmpPdf).use { output -> input.copyTo(output) }
-            } ?: return LocalImportResult(false, error = "无法读取 PDF 文件")
-
-            var totalImages = 0
-            var firstCoverPath = ""
-
-            ParcelFileDescriptor.open(tmpPdf, ParcelFileDescriptor.MODE_READ_ONLY).use { pfd ->
-                PdfRenderer(pfd).use { renderer ->
-                    val count = renderer.pageCount.coerceAtMost(MAX_IMAGES_PER_IMPORT)
-                    if (count <= 0) {
-                        dm.getOfflineDir(albumId).deleteRecursively()
-                        return LocalImportResult(false, error = "PDF 文件为空")
-                    }
-                    for (i in 0 until count) {
-                        renderer.openPage(i).use { page ->
-                            val targetW = (page.width * 2).coerceIn(720, 1440)
-                            val targetH = ((page.height.toFloat() / page.width.coerceAtLeast(1).toFloat()) * targetW)
-                                .toInt().coerceAtLeast(1)
-                            val bmp = Bitmap.createBitmap(targetW, targetH, Bitmap.Config.ARGB_8888)
-                            try {
-                                val canvas = Canvas(bmp)
-                                canvas.drawColor(Color.WHITE)
-                                page.render(bmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
-
-                                val outFile = File(chapterDir, String.format("%05d.webp", i + 1))
-                                FileOutputStream(outFile).use { fos ->
-                                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                                        bmp.compress(Bitmap.CompressFormat.WEBP_LOSSY, 90, fos)
-                                    } else {
-                                        @Suppress("DEPRECATION")
-                                        bmp.compress(Bitmap.CompressFormat.WEBP, 90, fos)
-                                    }
-                                }
-                                totalImages++
-                                if (firstCoverPath.isEmpty()) {
-                                    firstCoverPath = outFile.absolutePath
-                                }
-                            } finally {
-                                bmp.recycle()
-                            }
-                        }
-                    }
-                }
+            if (addedEpisodes.isEmpty()) {
+                if (existingComic == null) offlineDir.deleteRecursively()
+                return LocalImportResult(false, error = "所选文件中未发现可阅读的 CBZ / ZIP / PDF 漫画内容")
             }
 
             val comic = DownloadedComic(
                 albumId = albumId,
-                title = title,
-                author = "本地 PDF 导入",
+                title = baseTitle,
+                author = existingComic?.author ?: "本地漫画",
                 coverUrl = firstCoverPath,
-                episodes = listOf(Episode(id = chapterId, index = "1", title = title)),
+                episodes = addedEpisodes,
                 downloadDate = System.currentTimeMillis(),
-                totalImages = totalImages,
+                totalImages = totalAddedPages,
             )
             dm.addDownload(comic)
-            return LocalImportResult(true, comic = comic)
-        } finally {
-            tmpPdf.delete()
+            return LocalImportResult(true, comic = dm.getComic(albumId) ?: comic)
+        } catch (e: Exception) {
+            if (existingComic == null) {
+                try {
+                    offlineDir.deleteRecursively()
+                } catch (_: Exception) {
+                }
+            }
+            return LocalImportResult(false, error = e.message ?: "导入失败")
         }
     }
 
-    private fun sanitizeEntryName(original: String, seq: Int, ext: String): String {
-        val base = original.substringBeforeLast('.')
-            .replace(Regex("[^A-Za-z0-9._-]"), "_")
-            .take(64)
-            .ifEmpty { String.format("%05d", seq) }
-        return "${String.format("%05d", seq)}_$base.$ext"
+    private fun copyUriToFile(context: Context, uri: Uri, dest: File) {
+        dest.parentFile?.mkdirs()
+        context.contentResolver.openInputStream(uri)?.buffered()?.use { input ->
+            FileOutputStream(dest).buffered().use { output ->
+                input.copyTo(output)
+            }
+        } ?: throw IllegalStateException("无法读取所选文件")
+    }
+
+    /** When user selects multiple chapter files (e.g. "Manga_001.cbz", "Manga_002.cbz"), infer shared prefix as series title. */
+    private fun inferSeriesTitle(names: List<String>): String {
+        val bases = names.map { it.substringBeforeLast('.') }
+        if (bases.size < 2) return bases.firstOrNull().orEmpty().ifBlank { "本地漫画" }
+        var prefix = bases.first()
+        for (b in bases.drop(1)) {
+            prefix = prefix.commonPrefixWith(b)
+            if (prefix.isEmpty()) break
+        }
+        val cleaned = prefix.trimEnd('_', '-', ' ', '.', '第', '话', '章', '0', '1', '2', '3', '4', '5', '6', '7', '8', '9')
+        return if (cleaned.length >= 2) cleaned else bases.first()
     }
 
     private fun resolveDisplayName(context: Context, uri: Uri): String {

@@ -6,9 +6,9 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: "GitHub Release tag name (default: hardened-v4.2.0)"
+        description: "GitHub Release tag name (default: hardened-v4.3.0)"
         required: false
-        default: "hardened-v4.2.0"
+        default: "hardened-v4.3.0"
 
 permissions:
   contents: write
@@ -138,7 +138,7 @@ jobs:
       - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ inputs.release_tag || 'hardened-v4.2.0' }}
+          TAG: ${{ inputs.release_tag || 'hardened-v4.3.0' }}
         run: |
           set -euo pipefail
           if gh release view "$TAG" >/dev/null 2>&1; then
@@ -151,5 +151,5 @@ jobs:
               dist/JM-hardened-arm64-release.apk \
               dist/JM-hardened-arm64-release.apk.sha256 \
               --title "YOMII Hardened ($TAG)" \
-              --notes "Open-source security-hardened YOMII build featuring HTTP/2 connection reuse, configurable traffic-splitting modes, DNS-over-HTTPS (DoH) with visual latency statistics, memory & disk cache controls, async Kotlin image loading with shimmer placeholders, GIF/AVIF/WebP/JPG/PNG + CBZ/ZIP/PDF/EPUB download format conversion & local archive import, reader comfort upgrades (auto-scroll, brightness, warm filter, margin crop), incognito mode, FLAG_SECURE, biometric app lock, and atomic local JSON backup/restore."
+              --notes "Mihon-style per-chapter download storage & offline chapter detail screen, zero-freeze async offline/CBZ/ZIP/PDF lazy reader, cancellable per-chapter format conversion & export to Downloads/JM/<Manga>/, natural-order sorting, and fully functional category browsing with inline search, popularity/latest/likes/pictures sorting, date filters, and primary/sub-category selection."
           fi

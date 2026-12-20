@@ -35,13 +35,29 @@ data class DownloadProgress(
     val completed: Boolean = false,
 )
 
+data class ChapterStorageInfo(
+    val episode: Episode,
+    val pageCount: Int,
+    val sizeBytes: Long,
+    val isArchive: Boolean = false,
+    val isPdf: Boolean = false,
+)
+
 class DownloadManager private constructor(private val context: Context) {
 
     private val metadataFile = File(context.filesDir, "downloaded_comics.json")
+    private val lock = Any()
+
+    @Volatile
+    private var cachedList: List<DownloadedComic>? = null
+
     private val _downloadsVersion = MutableStateFlow(0)
     val downloadsVersion: StateFlow<Int> = _downloadsVersion.asStateFlow()
 
     companion object {
+        const val ARCHIVE_MANIFEST_NAME = "archive_pages.json"
+        const val PDF_MANIFEST_NAME = "pdf_manifest.json"
+
         @Volatile
         private var instance: DownloadManager? = null
 
@@ -79,28 +95,66 @@ class DownloadManager private constructor(private val context: Context) {
         return target
     }
 
-    /** 离线阅读图片目录: filesDir/offline_comics/{albumId}/{photoId}/ *.webp|jpg|png */
+    /** 离线阅读漫画根目录: filesDir/offline_comics/{albumId}/ */
     fun getOfflineDir(albumId: String): File {
         val root = File(context.filesDir, "offline_comics").also { it.mkdirs() }
         return safeChild(root, sanitizeId(albumId)).also { it.mkdirs() }
     }
 
+    /** 离线阅读单章目录: filesDir/offline_comics/{albumId}/{photoId}/ */
     fun getOfflineChapterDir(albumId: String, photoId: String): File =
         safeChild(getOfflineDir(albumId), sanitizeId(photoId)).also { it.mkdirs() }
 
-    /** 返回该漫画在本地已有离线图片的章节 photoId 集合。 */
+    /** 统计单个章节的页数与占用空间（支持图片目录、懒加载 CBZ/ZIP 清单与懒加载 PDF 清单）。 */
+    fun inspectChapter(albumId: String, episode: Episode): ChapterStorageInfo {
+        return try {
+            val chapterDir = File(File(File(context.filesDir, "offline_comics"), sanitizeId(albumId)), sanitizeId(episode.id))
+            if (!chapterDir.isDirectory) {
+                return ChapterStorageInfo(episode, 0, 0L)
+            }
+
+            val archiveManifest = File(chapterDir, ARCHIVE_MANIFEST_NAME)
+            if (archiveManifest.isFile) {
+                val json = JSONObject(archiveManifest.readText())
+                val count = json.optJSONArray("entries")?.length() ?: 0
+                val archivePath = json.optString("archive", "")
+                val size = if (archivePath.isNotBlank()) File(archivePath).length() else 0L
+                return ChapterStorageInfo(episode, count, size, isArchive = true)
+            }
+
+            val pdfManifest = File(chapterDir, PDF_MANIFEST_NAME)
+            if (pdfManifest.isFile) {
+                val json = JSONObject(pdfManifest.readText())
+                val count = json.optInt("page_count", 0)
+                val pdfPath = json.optString("pdf", "")
+                val size = if (pdfPath.isNotBlank()) File(pdfPath).length() else 0L
+                return ChapterStorageInfo(episode, count, size, isPdf = true)
+            }
+
+            val imgs = chapterDir.listFiles()?.filter { ImageDescrambler.isSupportedImageFile(it) } ?: emptyList()
+            val bytes = imgs.sumOf { it.length() }
+            ChapterStorageInfo(episode, imgs.size, bytes)
+        } catch (_: Exception) {
+            ChapterStorageInfo(episode, 0, 0L)
+        }
+    }
+
+    /** 检查单章目录是否有可阅读的离线内容（图片目录 / archive_pages.json / pdf_manifest.json）。 */
+    fun chapterHasContent(chapterDir: File): Boolean {
+        if (!chapterDir.isDirectory) return false
+        if (File(chapterDir, ARCHIVE_MANIFEST_NAME).isFile) return true
+        if (File(chapterDir, PDF_MANIFEST_NAME).isFile) return true
+        return chapterDir.listFiles()?.any { ImageDescrambler.isSupportedImageFile(it) } == true
+    }
+
+    /** 返回该漫画在本地已有离线内容的章节 photoId 集合。 */
     fun getDownloadedChapterIds(albumId: String): Set<String> {
         val result = mutableSetOf<String>()
         try {
             val dir = File(File(context.filesDir, "offline_comics"), sanitizeId(albumId))
             if (dir.isDirectory) {
                 dir.listFiles()?.forEach { sub ->
-                    if (sub.isDirectory) {
-                        val hasImg = sub.listFiles()?.any { f ->
-                            ImageDescrambler.isSupportedImageFile(f)
-                        } == true
-                        if (hasImg) result.add(sub.name)
-                    }
+                    if (chapterHasContent(sub)) result.add(sub.name)
                 }
             }
         } catch (_: Exception) {
@@ -108,17 +162,28 @@ class DownloadManager private constructor(private val context: Context) {
         return result
     }
 
-    /** 统计该漫画当前已下载的离线图片总数。 */
+    /** 统计该漫画当前已下载的离线总页数。 */
     fun countOfflineImages(albumId: String): Int {
         var count = 0
         try {
             val dir = File(File(context.filesDir, "offline_comics"), sanitizeId(albumId))
             if (dir.isDirectory) {
                 dir.listFiles()?.forEach { sub ->
-                    if (sub.isDirectory) {
-                        count += sub.listFiles()?.count { f ->
-                            ImageDescrambler.isSupportedImageFile(f)
-                        } ?: 0
+                    if (!sub.isDirectory) return@forEach
+                    val arch = File(sub, ARCHIVE_MANIFEST_NAME)
+                    val pdf = File(sub, PDF_MANIFEST_NAME)
+                    count += when {
+                        arch.isFile -> try {
+                            JSONObject(arch.readText()).optJSONArray("entries")?.length() ?: 0
+                        } catch (_: Exception) {
+                            0
+                        }
+                        pdf.isFile -> try {
+                            JSONObject(pdf.readText()).optInt("page_count", 0)
+                        } catch (_: Exception) {
+                            0
+                        }
+                        else -> sub.listFiles()?.count { ImageDescrambler.isSupportedImageFile(it) } ?: 0
                     }
                 }
             }
@@ -128,6 +193,142 @@ class DownloadManager private constructor(private val context: Context) {
     }
 
     fun getDownloads(): List<DownloadedComic> {
+        cachedList?.let { return it }
+        synchronized(lock) {
+            cachedList?.let { return it }
+            val loaded = readMetadataFromDisk()
+            cachedList = loaded
+            return loaded
+        }
+    }
+
+    fun getComic(albumId: String): DownloadedComic? =
+        getDownloads().find { it.albumId == albumId }
+
+    fun isDownloaded(albumId: String): Boolean =
+        getDownloads().any { it.albumId == albumId }
+
+    /**
+     * 添加或合并已下载的章节记录。
+     * 同一本漫画分批下载不同章节时，会按自然顺序合并已下载章节列表而非覆盖旧章节。
+     */
+    fun addDownload(comic: DownloadedComic) {
+        synchronized(lock) {
+            val existingList = getDownloads()
+            val prev = existingList.find { it.albumId == comic.albumId }
+            val mergedEpisodes = if (prev != null) {
+                val byId = LinkedHashMap<String, Episode>()
+                prev.episodes.forEach { byId[it.id] = it }
+                comic.episodes.forEach { byId[it.id] = it }
+                byId.values.sortedWith(
+                    compareBy<Episode>({ it.index.toIntOrNull() ?: Int.MAX_VALUE })
+                        .thenComparator { a, b -> NaturalOrderComparator.compare(a.title, b.title) },
+                )
+            } else {
+                comic.episodes
+            }
+            val actualCount = countOfflineImages(comic.albumId).takeIf { it > 0 } ?: comic.totalImages
+            val merged = comic.copy(
+                episodes = mergedEpisodes,
+                totalImages = actualCount,
+                coverUrl = comic.coverUrl.ifBlank { prev?.coverUrl.orEmpty() },
+            )
+            val list = existingList.filter { it.albumId != comic.albumId }.toMutableList()
+            list.add(0, merged)
+            saveDownloadsLocked(list)
+            _downloadsVersion.value += 1
+        }
+    }
+
+    /** 删除单本漫画中的指定章节；若所有章节都被删除则一并移除整本记录。 */
+    fun removeChapters(albumId: String, chapterIds: Set<String>) {
+        if (chapterIds.isEmpty()) return
+        synchronized(lock) {
+            val existingList = getDownloads()
+            val comic = existingList.find { it.albumId == albumId } ?: return
+            val offlineDir = getOfflineDir(albumId)
+
+            for (chId in chapterIds) {
+                try {
+                    val chDir = safeChild(offlineDir, sanitizeId(chId))
+                    // If this chapter owned an exclusive archive/pdf inside chDir, deleteRecursively cleans it too
+                    chDir.deleteRecursively()
+                } catch (_: Exception) {
+                }
+            }
+
+            val remainingEpisodes = comic.episodes.filter { it.id !in chapterIds }
+            if (remainingEpisodes.isEmpty()) {
+                offlineDir.deleteRecursively()
+                val updatedList = existingList.filter { it.albumId != albumId }
+                saveDownloadsLocked(updatedList)
+            } else {
+                val newTotal = countOfflineImages(albumId)
+                val updatedComic = comic.copy(
+                    episodes = remainingEpisodes,
+                    totalImages = newTotal,
+                )
+                val updatedList = existingList.map { if (it.albumId == albumId) updatedComic else it }
+                saveDownloadsLocked(updatedList)
+            }
+            _downloadsVersion.value += 1
+        }
+    }
+
+    fun removeDownload(albumId: String) {
+        synchronized(lock) {
+            val existing = getDownloads()
+            val comic = existing.find { it.albumId == albumId }
+            val list = existing.filter { it.albumId != albumId }
+            saveDownloadsLocked(list)
+
+            getOfflineDir(albumId).deleteRecursively()
+
+            if (comic != null) {
+                val downloadsDir = File(context.filesDir, "downloads")
+                val safe = sanitizeFileName(comic.title)
+                listOf("zip", "cbz", "pdf", "epub").forEach { ext ->
+                    safeChild(downloadsDir, "$safe.$ext").delete()
+                    deleteExportFromMediaStore("$safe.$ext")
+                }
+            }
+            _downloadsVersion.value += 1
+        }
+    }
+
+    fun removeDownloads(albumIds: List<String>) {
+        synchronized(lock) {
+            val set = albumIds.toSet()
+            val existing = getDownloads()
+            val toRemove = existing.filter { it.albumId in set }
+            val list = existing.filter { it.albumId !in set }
+            saveDownloadsLocked(list)
+
+            albumIds.forEach { getOfflineDir(it).deleteRecursively() }
+
+            val downloadsDir = File(context.filesDir, "downloads")
+            for (comic in toRemove) {
+                val safe = sanitizeFileName(comic.title)
+                listOf("zip", "cbz", "pdf", "epub").forEach { ext ->
+                    safeChild(downloadsDir, "$safe.$ext").delete()
+                    deleteExportFromMediaStore("$safe.$ext")
+                }
+            }
+            _downloadsVersion.value += 1
+        }
+    }
+
+    private fun deleteExportFromMediaStore(displayName: String) {
+        try {
+            val collection = MediaStore.Downloads.EXTERNAL_CONTENT_URI
+            val selection = "${MediaStore.MediaColumns.DISPLAY_NAME} = ?"
+            val selectionArgs = arrayOf(displayName)
+            context.contentResolver.delete(collection, selection, selectionArgs)
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun readMetadataFromDisk(): List<DownloadedComic> {
         if (!metadataFile.exists()) return emptyList()
         return try {
             val arr = JSONArray(metadataFile.readText())
@@ -160,85 +361,8 @@ class DownloadManager private constructor(private val context: Context) {
         }
     }
 
-    fun isDownloaded(albumId: String): Boolean =
-        getDownloads().any { it.albumId == albumId }
-
-    /**
-     * 添加或合并已下载的章节记录。
-     * 同一本漫画分批下载不同章节时，会合并已下载章节列表而非覆盖旧章节。
-     */
-    fun addDownload(comic: DownloadedComic) {
-        val existingList = getDownloads()
-        val prev = existingList.find { it.albumId == comic.albumId }
-        val mergedEpisodes = if (prev != null) {
-            val byId = LinkedHashMap<String, Episode>()
-            prev.episodes.forEach { byId[it.id] = it }
-            comic.episodes.forEach { byId[it.id] = it }
-            byId.values.sortedWith(
-                compareBy<Episode>({ it.index.toIntOrNull() ?: Int.MAX_VALUE }, { it.id }),
-            )
-        } else {
-            comic.episodes
-        }
-        val actualCount = countOfflineImages(comic.albumId).takeIf { it > 0 } ?: comic.totalImages
-        val merged = comic.copy(
-            episodes = mergedEpisodes,
-            totalImages = actualCount,
-        )
-        val list = existingList.filter { it.albumId != comic.albumId }.toMutableList()
-        list.add(0, merged)
-        saveDownloads(list)
-        _downloadsVersion.value += 1
-    }
-
-    fun removeDownload(albumId: String) {
-        val comic = getDownloads().find { it.albumId == albumId }
-        val list = getDownloads().filter { it.albumId != albumId }
-        saveDownloads(list)
-
-        getOfflineDir(albumId).deleteRecursively()
-
-        if (comic != null) {
-            val downloadsDir = File(context.filesDir, "downloads")
-            val safe = sanitizeFileName(comic.title)
-            listOf("zip", "cbz", "pdf", "epub").forEach { ext ->
-                safeChild(downloadsDir, "$safe.$ext").delete()
-                deleteExportFromMediaStore("$safe.$ext")
-            }
-        }
-        _downloadsVersion.value += 1
-    }
-
-    fun removeDownloads(albumIds: List<String>) {
-        val set = albumIds.toSet()
-        val toRemove = getDownloads().filter { it.albumId in set }
-        val list = getDownloads().filter { it.albumId !in set }
-        saveDownloads(list)
-
-        albumIds.forEach { getOfflineDir(it).deleteRecursively() }
-
-        val downloadsDir = File(context.filesDir, "downloads")
-        for (comic in toRemove) {
-            val safe = sanitizeFileName(comic.title)
-            listOf("zip", "cbz", "pdf", "epub").forEach { ext ->
-                safeChild(downloadsDir, "$safe.$ext").delete()
-                deleteExportFromMediaStore("$safe.$ext")
-            }
-        }
-        _downloadsVersion.value += 1
-    }
-
-    private fun deleteExportFromMediaStore(displayName: String) {
-        try {
-            val collection = MediaStore.Downloads.EXTERNAL_CONTENT_URI
-            val selection = "${MediaStore.MediaColumns.DISPLAY_NAME} = ?"
-            val selectionArgs = arrayOf(displayName)
-            context.contentResolver.delete(collection, selection, selectionArgs)
-        } catch (_: Exception) {
-        }
-    }
-
-    private fun saveDownloads(list: List<DownloadedComic>) {
+    private fun saveDownloadsLocked(list: List<DownloadedComic>) {
+        cachedList = list
         val arr = JSONArray()
         list.forEach { comic ->
             val epArr = JSONArray()
@@ -259,6 +383,12 @@ class DownloadManager private constructor(private val context: Context) {
                 put("totalImages", comic.totalImages)
             })
         }
-        metadataFile.writeText(arr.toString())
+        val tmp = File(context.filesDir, "downloaded_comics.json.tmp")
+        tmp.writeText(arr.toString())
+        if (metadataFile.exists()) metadataFile.delete()
+        if (!tmp.renameTo(metadataFile)) {
+            tmp.copyTo(metadataFile, overwrite = true)
+            tmp.delete()
+        }
     }
 }

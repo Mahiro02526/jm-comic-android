@@ -81,12 +81,14 @@ class PythonService {
         time: String = "a",
         category: String = "0",
         orderBy: String = "mv",
+        subCategory: String = "",
     ): JSONObject {
         val payload = JSONObject().apply {
             put("page", page)
             put("time", time)
             put("category", category)
             put("order_by", orderBy)
+            if (subCategory.isNotBlank()) put("sub_category", subCategory)
         }
         return invoke("categories_filter", payload)
     }
@@ -248,8 +250,10 @@ class PythonService {
         page: Int = 1,
         orderBy: String = "mr",
         time: String = "a",
-        category: String = "all",
+        category: String = "0",
         mainTag: Int = 0,
+        year: Int? = null,
+        month: Int? = null,
     ): JSONObject {
         val payload = JSONObject().apply {
             put("query", query)
@@ -258,6 +262,8 @@ class PythonService {
             put("time", time)
             put("category", category)
             put("main_tag", mainTag)
+            if (year != null) put("year", year)
+            if (month != null) put("month", month)
         }
         return invoke("search", payload)
     }

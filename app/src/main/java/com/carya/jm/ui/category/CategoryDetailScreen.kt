@@ -8,15 +8,15 @@ import com.carya.jm.ui.home.HomeScreen
 import com.carya.jm.ui.home.HomeViewModel
 
 /**
- * 分类详情页：根据分类页传来的 [label] 在 [CATEGORY_GROUPS] 中查找对应条目，
- * 复用 [HomeScreen] 的漫画网格 UI 和无限滚动加载逻辑。
- * 不显示时间/分类筛选行（筛选只在首页提供）。
+ * 分类/标签详情页：
+ * 复用 [HomeScreen] 的漫画网格 UI，并完整启用排序/人气、日期筛选、主分类/子分类和搜索入口。
  */
 @Composable
 fun CategoryDetailScreen(
     label: String,
     onComicClick: (com.carya.jm.data.model.ComicItem) -> Unit,
     onBack: () -> Unit,
+    onSearchClick: (() -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
     val entry = findCategoryEntry(label)
@@ -27,11 +27,9 @@ fun CategoryDetailScreen(
             orderBy = entry.orderBy,
             time = entry.time,
             query = entry.query,
-            // 标签类目走 search 接口 + main_tag=3（按标签搜索）
             mainTag = if (entry.kind == "search") 3 else 0,
         )
     } else {
-        // Fallback: unknown label -> all comics, latest first
         ComicQuery(category = "0", orderBy = "mr")
     }
 
@@ -45,7 +43,8 @@ fun CategoryDetailScreen(
         modifier = modifier,
         viewModel = vm,
         title = label,
-        showFilters = false,
+        showFilters = true,
         onBack = onBack,
+        onSearchClick = onSearchClick,
     )
 }

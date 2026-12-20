@@ -90,11 +90,13 @@ private object Routes {
     const val FAVORITES = "favorites"
     const val HISTORY = "history"
     const val DOWNLOAD = "download"
+    const val OFFLINE_DETAIL = "offline_detail/{albumId}"
     const val SETTINGS = "settings"
     const val ABOUT = "about"
     const val CATEGORY_DETAIL = "category/{label}"
     const val READER = "reader/{albumId}/{photoId}"
     fun detail(albumId: String) = "detail/$albumId"
+    fun offlineDetail(albumId: String) = "offline_detail/" + android.net.Uri.encode(albumId)
     fun categoryDetail(label: String) =
         "category/" + android.net.Uri.encode(label)
     fun reader(albumId: String, photoId: String) = "reader/$albumId/$photoId"
@@ -266,9 +268,24 @@ fun AppNavigation() {
         composable(Routes.DOWNLOAD) {
             com.carya.jm.ui.download.DownloadScreen(
                 onBack = { navController.popBackStack() },
-                onReadComic = { albumId, photoId, episodes ->
+                onOpenComic = { albumId ->
+                    navController.navigate(Routes.offlineDetail(albumId))
+                },
+            )
+        }
+        composable(
+            route = Routes.OFFLINE_DETAIL,
+            arguments = listOf(
+                navArgument("albumId") { type = NavType.StringType },
+            ),
+        ) { backStackEntry ->
+            val albumId = backStackEntry.arguments?.getString("albumId").orEmpty()
+            com.carya.jm.ui.download.OfflineDetailScreen(
+                albumId = albumId,
+                onBack = { navController.popBackStack() },
+                onReadChapter = { aid, photoId, episodes ->
                     ReaderNav.pendingEpisodes = episodes
-                    navController.navigate(Routes.reader(albumId, photoId))
+                    navController.navigate(Routes.reader(aid, photoId))
                 },
             )
         }
@@ -296,6 +313,11 @@ fun AppNavigation() {
                     navController.navigate(Routes.detail(item.id))
                 },
                 onBack = { navController.popBackStack() },
+                onSearchClick = {
+                    SearchNav.pendingQuery = ""
+                    SearchNav.pendingMainTag = 0
+                    navController.navigate(Routes.SEARCH)
+                },
             )
         }
     }

@@ -79,11 +79,14 @@ import com.carya.jm.data.download.DownloadManager
 import com.carya.jm.data.download.DownloadProgress
 import com.carya.jm.data.download.DownloadService
 import com.carya.jm.data.download.DownloadedComic
+import com.carya.jm.data.download.ExportProgress
 import com.carya.jm.data.download.LocalComicImporter
-import com.carya.jm.data.model.Episode
 import com.carya.jm.data.settings.AppSettings
 import com.carya.jm.ui.reader.ImageDescrambler
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -96,10 +99,11 @@ import kotlin.math.roundToInt
 @Composable
 fun DownloadScreen(
     onBack: () -> Unit,
-    onReadComic: (albumId: String, photoId: String, episodes: List<Episode>) -> Unit,
+    onOpenComic: (albumId: String) -> Unit,
     viewModel: DownloadViewModel = androidx.lifecycle.viewmodel.compose.viewModel(),
 ) {
-    LaunchedEffect(Unit) { viewModel.loadDownloads() }
+    val downloadsVersion by DownloadManager.get().downloadsVersion.collectAsState()
+    LaunchedEffect(downloadsVersion) { viewModel.loadDownloads() }
 
     val state by viewModel.state.collectAsState()
     val context = LocalContext.current
@@ -108,24 +112,30 @@ fun DownloadScreen(
     val showDeleteDialog = remember { mutableStateOf(false) }
     var showFormatConfigSheet by remember { mutableStateOf(false) }
     var comicToExport by remember { mutableStateOf<DownloadedComic?>(null) }
-    var isImporting by remember { mutableStateOf(false) }
-    var isExporting by remember { mutableStateOf(false) }
+    var importStatus by remember { mutableStateOf<String?>(null) }
+    var activeExportJob by remember { mutableStateOf<Job?>(null) }
+    var exportProgress by remember { mutableStateOf<ExportProgress?>(null) }
 
+    // Supports selecting ONE or MULTIPLE CBZ/ZIP/PDF chapter files at once (Mihon style)
     val importLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.OpenDocument(),
-    ) { uri ->
-        if (uri == null || isImporting) return@rememberLauncherForActivityResult
-        isImporting = true
+        contract = ActivityResultContracts.OpenMultipleDocuments(),
+    ) { uris ->
+        if (uris.isEmpty() || importStatus != null) return@rememberLauncherForActivityResult
+        importStatus = "正在索引所选的 ${uris.size} 个本地文件…"
         scope.launch {
             val res = withContext(Dispatchers.IO) {
-                LocalComicImporter.importFromUri(context, uri)
+                LocalComicImporter.importUris(
+                    context = context,
+                    uris = uris,
+                    onStatus = { s -> importStatus = s },
+                )
             }
-            isImporting = false
+            importStatus = null
             if (res.ok && res.comic != null) {
                 viewModel.loadDownloads()
                 Toast.makeText(
                     context,
-                    "已导入「${res.comic.title}」(${res.comic.totalImages} 页)",
+                    "已导入「${res.comic.title}」(${res.comic.episodes.size} 章 · ${res.comic.totalImages} 页)",
                     Toast.LENGTH_LONG,
                 ).show()
             } else {
@@ -136,6 +146,47 @@ fun DownloadScreen(
                 ).show()
             }
         }
+    }
+
+    // Cancellable progress dialog for format conversion / export
+    val currentExp = exportProgress
+    if (currentExp != null) {
+        AlertDialog(
+            onDismissRequest = { /* User cancels via button */ },
+            title = { Text("正在转换 / 导出") },
+            text = {
+                Column(modifier = Modifier.fillMaxWidth()) {
+                    Text(currentExp.message, style = MaterialTheme.typography.bodyMedium)
+                    Spacer(modifier = Modifier.height(10.dp))
+                    if (currentExp.totalPages > 0) {
+                        LinearProgressIndicator(
+                            progress = {
+                                (currentExp.currentPage.toFloat() / currentExp.totalPages.toFloat()).coerceIn(0f, 1f)
+                            },
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    } else {
+                        LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                    }
+                    Spacer(modifier = Modifier.height(6.dp))
+                    Text(
+                        text = "章节进度：${currentExp.currentChapter} / ${currentExp.totalChapters}",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    activeExportJob?.cancel()
+                    activeExportJob = null
+                    exportProgress = null
+                    Toast.makeText(context, "已取消转换/导出", Toast.LENGTH_SHORT).show()
+                }) {
+                    Text("取消")
+                }
+            },
+        )
     }
 
     if (showDeleteDialog.value) {
@@ -194,11 +245,11 @@ fun DownloadScreen(
                                     ),
                                 )
                             },
-                            enabled = !isImporting,
+                            enabled = importStatus == null,
                         ) {
                             Icon(
                                 imageVector = Icons.Default.UploadFile,
-                                contentDescription = "导入本地 CBZ/ZIP/PDF",
+                                contentDescription = "导入本地 CBZ/ZIP/PDF（支持多选分章）",
                             )
                         }
                         IconButton(onClick = { showFormatConfigSheet = true }) {
@@ -221,10 +272,10 @@ fun DownloadScreen(
                 .fillMaxSize()
                 .padding(innerPadding),
         ) {
-            if (isImporting || isExporting) {
+            if (importStatus != null) {
                 LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
                 Text(
-                    text = if (isImporting) "正在导入本地漫画文件，请稍候…" else "正在转换并导出漫画文件…",
+                    text = importStatus!!,
                     style = MaterialTheme.typography.labelMedium,
                     color = MaterialTheme.colorScheme.primary,
                     modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp),
@@ -249,7 +300,10 @@ fun DownloadScreen(
                         modifier = Modifier.fillMaxSize(),
                         contentAlignment = Alignment.Center,
                     ) {
-                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                        Column(
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            modifier = Modifier.padding(horizontal = 24.dp),
+                        ) {
                             Text(
                                 text = "暂无下载或本地导入的漫画",
                                 style = MaterialTheme.typography.bodyLarge,
@@ -257,7 +311,7 @@ fun DownloadScreen(
                             )
                             Spacer(modifier = Modifier.height(8.dp))
                             Text(
-                                text = "点击右上角图标可导入本地 CBZ / ZIP / PDF，或配置格式转换选项",
+                                text = "点击右上角图标可一次导入一个或多个 CBZ / ZIP / PDF 文件（按章懒加载秒开），或配置格式转换选项",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
@@ -291,14 +345,8 @@ fun DownloadScreen(
                                     if (state.isMultiSelectMode) {
                                         viewModel.toggleSelection(comic.albumId)
                                     } else {
-                                        val firstEpisode = comic.episodes.firstOrNull()
-                                        if (firstEpisode != null) {
-                                            onReadComic(
-                                                comic.albumId,
-                                                firstEpisode.id,
-                                                comic.episodes,
-                                            )
-                                        }
+                                        // Mihon 风格：先进入离线章节列表页，自由选择单章阅读/转换/删除
+                                        onOpenComic(comic.albumId)
                                     }
                                 },
                                 onLongClick = { viewModel.toggleSelection(comic.albumId) },
@@ -320,22 +368,25 @@ fun DownloadScreen(
 
     val targetExportComic = comicToExport
     if (targetExportComic != null) {
-        ExportDownloadedComicSheet(
-            comic = targetExportComic,
+        ChapterConvertExportSheet(
+            comicTitle = targetExportComic.title,
+            chapters = targetExportComic.episodes,
             onDismiss = { comicToExport = null },
-            onConfirm = { exportFormat, imageFormat, quality, perChapter ->
+            onConfirm = { chosenEpisodes, exportFormat, imageFormat, quality, perChapter ->
                 comicToExport = null
-                isExporting = true
-                scope.launch {
-                    val msg = withContext(Dispatchers.IO) {
-                        try {
+                activeExportJob?.cancel()
+                exportProgress = ExportProgress(0, chosenEpisodes.size, 0, 0, "正在准备…")
+
+                activeExportJob = scope.launch {
+                    val msg = try {
+                        withContext(Dispatchers.IO) {
                             val offlineDir = DownloadManager.get().getOfflineDir(targetExportComic.albumId)
-                            val chapterDirs = targetExportComic.episodes.mapNotNull { ep ->
+                            val chapterDirs = chosenEpisodes.mapNotNull { ep ->
                                 val d = File(offlineDir, ep.id)
                                 if (d.isDirectory) ep to d else null
                             }
                             if (chapterDirs.isEmpty()) {
-                                "未找到离线图片文件"
+                                "未找到选中章节的离线文件"
                             } else {
                                 var convertedCount = 0
                                 if (imageFormat != ImageDescrambler.TARGET_ORIGINAL) {
@@ -343,6 +394,8 @@ fun DownloadScreen(
                                         chapterDirs = chapterDirs,
                                         targetFormat = imageFormat,
                                         quality = quality,
+                                        isCancelled = { !isActive },
+                                        onProgress = { p -> exportProgress = p },
                                     )
                                 }
                                 val exportedFiles = if (exportFormat != ComicExporter.EXPORT_NONE) {
@@ -353,6 +406,8 @@ fun DownloadScreen(
                                         chapterDirs = chapterDirs,
                                         exportFormat = exportFormat,
                                         perChapter = perChapter,
+                                        isCancelled = { !isActive },
+                                        onProgress = { p -> exportProgress = p },
                                     )
                                 } else {
                                     0
@@ -361,17 +416,28 @@ fun DownloadScreen(
                                     if (convertedCount > 0) append("已转换 $convertedCount 张图片为 ${imageFormat.uppercase()}")
                                     if (exportedFiles > 0) {
                                         if (isNotEmpty()) append("，")
-                                        append("已导出 $exportedFiles 个 ${exportFormat.uppercase()} 到 Downloads/JM")
+                                        val dest = if (perChapter || (exportFormat == ComicExporter.EXPORT_PDF && chapterDirs.size > 1)) {
+                                            "Downloads/JM/${ComicExporter.sanitizeTitle(targetExportComic.title)}/"
+                                        } else {
+                                            "Downloads/JM/"
+                                        }
+                                        append("已导出 $exportedFiles 个 ${exportFormat.uppercase()} 到 $dest")
                                     }
                                     if (isEmpty()) append("操作完成")
                                 }
                             }
-                        } catch (e: Exception) {
-                            "导出失败：${e.message ?: "未知错误"}"
                         }
+                    } catch (_: CancellationException) {
+                        null
+                    } catch (e: Exception) {
+                        "导出失败：${e.message ?: "未知错误"}"
+                    } finally {
+                        exportProgress = null
+                        activeExportJob = null
                     }
-                    isExporting = false
-                    Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+                    if (!msg.isNullOrBlank()) {
+                        Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+                    }
                 }
             },
         )
@@ -474,7 +540,7 @@ private fun DownloadFormatConfigSheet(
 
             Spacer(modifier = Modifier.height(10.dp))
             Text(
-                text = "默认导出打包格式（保存到 Downloads/JM）",
+                text = "默认导出打包格式（按章保存至 Downloads/JM/漫画名/）",
                 style = MaterialTheme.typography.labelLarge,
                 fontWeight = FontWeight.SemiBold,
             )
@@ -485,7 +551,7 @@ private fun DownloadFormatConfigSheet(
             ) {
                 listOf(
                     ComicExporter.EXPORT_NONE to "仅应用内离线",
-                    ComicExporter.EXPORT_CBZ to "CBZ",
+                    ComicExporter.EXPORT_CBZ to "CBZ（推荐）",
                     ComicExporter.EXPORT_ZIP to "ZIP",
                     ComicExporter.EXPORT_PDF to "PDF",
                     ComicExporter.EXPORT_EPUB to "EPUB",
@@ -514,9 +580,9 @@ private fun DownloadFormatConfigSheet(
                 horizontalArrangement = Arrangement.SpaceBetween,
             ) {
                 Column(modifier = Modifier.weight(1f)) {
-                    Text("按章节分别导出独立文件", style = MaterialTheme.typography.bodyMedium)
+                    Text("按章节分别导出独立文件（推荐）", style = MaterialTheme.typography.bodyMedium)
                     Text(
-                        "开启后每章生成单独的 CBZ/ZIP/PDF/EPUB；关闭则整本合并",
+                        "每章独立保存至 Downloads/JM/<漫画名>/，避免多章合并导致无法选章或卡顿",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
@@ -585,145 +651,6 @@ private fun DownloadFormatConfigSheet(
                 shape = RoundedCornerShape(12.dp),
             ) {
                 Text("完成")
-            }
-        }
-    }
-}
-
-@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
-@Composable
-private fun ExportDownloadedComicSheet(
-    comic: DownloadedComic,
-    onDismiss: () -> Unit,
-    onConfirm: (exportFormat: String, imageFormat: String, quality: Int, perChapter: Boolean) -> Unit,
-) {
-    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
-    var exportFormat by remember {
-        mutableStateOf(
-            AppSettings.defaultDownloadExportFormat.takeIf { it != ComicExporter.EXPORT_NONE }
-                ?: ComicExporter.EXPORT_CBZ
-        )
-    }
-    var imageFormat by remember { mutableStateOf(ImageDescrambler.TARGET_ORIGINAL) }
-    var quality by remember { mutableIntStateOf(AppSettings.downloadImageQuality) }
-    var perChapter by remember { mutableStateOf(AppSettings.exportPerChapter) }
-
-    ModalBottomSheet(
-        onDismissRequest = onDismiss,
-        sheetState = sheetState,
-    ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(
-                    start = 20.dp,
-                    end = 20.dp,
-                    bottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding() + 20.dp,
-                ),
-        ) {
-            Text(
-                text = "格式转换 / 导出：${comic.title}",
-                style = MaterialTheme.typography.titleMedium,
-                fontWeight = FontWeight.Bold,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
-            Spacer(modifier = Modifier.height(12.dp))
-
-            Text("导出打包格式", style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold)
-            Spacer(modifier = Modifier.height(6.dp))
-            FlowRow(
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalArrangement = Arrangement.spacedBy(4.dp),
-            ) {
-                listOf(
-                    ComicExporter.EXPORT_CBZ to "CBZ",
-                    ComicExporter.EXPORT_ZIP to "ZIP",
-                    ComicExporter.EXPORT_PDF to "PDF",
-                    ComicExporter.EXPORT_EPUB to "EPUB",
-                    ComicExporter.EXPORT_NONE to "仅原地转图片",
-                ).forEach { (key, label) ->
-                    FilterChip(
-                        selected = exportFormat == key,
-                        onClick = { exportFormat = key },
-                        label = { Text(label) },
-                        shape = RoundedCornerShape(16.dp),
-                        colors = FilterChipDefaults.filterChipColors(
-                            selectedContainerColor = MaterialTheme.colorScheme.primary,
-                            selectedLabelColor = MaterialTheme.colorScheme.onPrimary,
-                        ),
-                    )
-                }
-            }
-
-            Spacer(modifier = Modifier.height(10.dp))
-            Text("重编码离线图片格式", style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold)
-            Spacer(modifier = Modifier.height(6.dp))
-            FlowRow(
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalArrangement = Arrangement.spacedBy(4.dp),
-            ) {
-                listOf(
-                    ImageDescrambler.TARGET_ORIGINAL to "不转换",
-                    ImageDescrambler.TARGET_WEBP to "转为 WebP",
-                    ImageDescrambler.TARGET_JPG to "转为 JPG",
-                    ImageDescrambler.TARGET_PNG to "转为 PNG",
-                ).forEach { (key, label) ->
-                    FilterChip(
-                        selected = imageFormat == key,
-                        onClick = { imageFormat = key },
-                        label = { Text(label) },
-                        shape = RoundedCornerShape(16.dp),
-                        colors = FilterChipDefaults.filterChipColors(
-                            selectedContainerColor = MaterialTheme.colorScheme.primary,
-                            selectedLabelColor = MaterialTheme.colorScheme.onPrimary,
-                        ),
-                    )
-                }
-            }
-
-            if (imageFormat == ImageDescrambler.TARGET_WEBP || imageFormat == ImageDescrambler.TARGET_JPG) {
-                Spacer(modifier = Modifier.height(6.dp))
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Text("转换画质", style = MaterialTheme.typography.bodyMedium)
-                    Text(
-                        "$quality%",
-                        style = MaterialTheme.typography.labelLarge,
-                        color = MaterialTheme.colorScheme.primary,
-                    )
-                }
-                Slider(
-                    value = quality.toFloat(),
-                    onValueChange = { quality = it.roundToInt().coerceIn(60, 100) },
-                    valueRange = 60f..100f,
-                    steps = 7,
-                )
-            }
-
-            if (comic.episodes.size > 1 && exportFormat != ComicExporter.EXPORT_NONE) {
-                Spacer(modifier = Modifier.height(8.dp))
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                ) {
-                    Text("按章节分别导出（${comic.episodes.size} 个文件）", style = MaterialTheme.typography.bodyMedium)
-                    Switch(checked = perChapter, onCheckedChange = { perChapter = it })
-                }
-            }
-
-            Spacer(modifier = Modifier.height(14.dp))
-            Button(
-                onClick = { onConfirm(exportFormat, imageFormat, quality, perChapter) },
-                enabled = exportFormat != ComicExporter.EXPORT_NONE || imageFormat != ImageDescrambler.TARGET_ORIGINAL,
-                modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(12.dp),
-            ) {
-                Text("开始转换 / 导出")
             }
         }
     }
@@ -925,13 +852,13 @@ private fun DownloadItem(
                 )
                 Spacer(modifier = Modifier.height(4.dp))
                 Text(
-                    text = "${comic.episodes.size} 章 · ${comic.totalImages} 张图片",
+                    text = "${comic.episodes.size} 章 · ${comic.totalImages} 页（点击选章阅读）",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
                 Spacer(modifier = Modifier.height(2.dp))
                 Text(
-                    text = if (comic.albumId.startsWith("local_")) "本地导入 · $dateStr" else "下载于 $dateStr",
+                    text = if (comic.albumId.startsWith("local_")) "本地导入 · $dateStr" else "离线下载 · $dateStr",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -941,7 +868,7 @@ private fun DownloadItem(
                 IconButton(onClick = onExport) {
                     Icon(
                         imageVector = Icons.Default.IosShare,
-                        contentDescription = "转换/导出",
+                        contentDescription = "按章转换/导出",
                         tint = MaterialTheme.colorScheme.primary,
                         modifier = Modifier.size(20.dp),
                     )

@@ -44,7 +44,7 @@ val CATEGORY_GROUPS: List<CategoryGroup> = listOf(
             CategoryEntry("短篇", kind = "filter", category = "short", orderBy = "mr"),
             CategoryEntry("韩漫", kind = "filter", category = "hanman", orderBy = "mr"),
             CategoryEntry("美漫", kind = "filter", category = "meiman", orderBy = "mr"),
-            CategoryEntry("Cosplay", kind = "filter", category = "doujin_cosplay", orderBy = "mr"),
+            CategoryEntry("Cosplay", kind = "filter", category = "another_cosplay", orderBy = "mr"),
             CategoryEntry("3D", kind = "filter", category = "3D", orderBy = "mr"),
             CategoryEntry("禁漫汉化组", kind = "search", query = "禁漫汉化组"),
             CategoryEntry("其他类", kind = "filter", category = "another", orderBy = "mr"),

@@ -522,53 +522,114 @@ def get_user_info(_payload: dict) -> str:
 # Browsing -- does NOT require login (uses _ensure_client)
 # ---------------------------------------------------------------------------
 
-def categories_filter(payload: dict) -> str:
-    """Fetch comics filtered by category / time / order.
+_CATEGORY_TITLE_ALIASES = {
+    "doujin": ("同人", "同人誌", "同人志"),
+    "single": ("单本", "單本", "单行本", "單行本"),
+    "short": ("短篇",),
+    "hanman": ("韩漫", "韓漫"),
+    "meiman": ("美漫", "欧美", "歐美"),
+    "3d": ("3d",),
+    "another_cosplay": ("cosplay", "角色扮演"),
+    "doujin_cosplay": ("cosplay", "角色扮演"),
+    "another": ("其他", "其他类", "其他類"),
+}
 
-    Payload keys (all optional):
-        page     (int, default 1)
-        time     (str, default "a")   -- "a"=all, "t"=today, "w"=week, "m"=month
-        category (str, default "0")   -- "0"=all, "doujin", "single", "short", "hanman", etc.
-        order_by (str, default "mv")  -- "mr"=latest, "mv"=most viewed, "tf"=likes, "tr"=score
+
+def _item_matches_category(info: dict, category: str) -> bool:
+    """Match an API item's category/category_sub against a primary category slug."""
+    cat_key = (category or "").strip().lower()
+    if not cat_key or cat_key in ("0", "all"):
+        return True
+    aliases = _CATEGORY_TITLE_ALIASES.get(cat_key)
+    if not aliases:
+        return True
+    if not isinstance(info, dict):
+        return False
+    texts = []
+    for field in ("category", "category_sub"):
+        val = info.get(field)
+        if isinstance(val, dict):
+            t = str(val.get("title", "") or "").strip().lower()
+            if t:
+                texts.append(t)
+        elif isinstance(val, str) and val.strip():
+            texts.append(val.strip().lower())
+    if not texts:
+        return True
+    return any(alias in txt for txt in texts for alias in aliases)
+
+
+def categories_filter(payload: dict) -> str:
+    """Fetch comics filtered by primary category, sub-category, date range, and sort order.
+
+    JM mobile API `/categories/filter` contract:
+    - `c`: primary category slug (or `{category}_{sub_category}` when sub_category is set)
+    - `o`: `mr` (latest), `mv` (popularity all), `mv_t` (today), `mv_w` (week),
+           `mv_m` (month), `tf` (most likes), `mp` (most pictures).
+      Only `mv` accepts `_t/_w/_m` time suffixes; sending `mr_w` / `tf_t` is rejected
+      or silently ignored by JM servers.
     """
-    page = int(payload.get("page", 1))
-    time = payload.get("time", "a")
-    category = payload.get("category", "0")
-    order_by = payload.get("order_by", "mv")
+    page = max(1, int(payload.get("page", 1)))
+    time_range = str(payload.get("time", "a") or "a").strip().lower()
+    category = str(payload.get("category", "0") or "0").strip()
+    sub_category = str(payload.get("sub_category", "") or "").strip()
+    order_by = str(payload.get("order_by", "mv") or "mv").strip().lower()
+
+    if category == "doujin_cosplay":
+        category = "another_cosplay"
+    if order_by not in ("mr", "mv", "tf", "mp"):
+        order_by = "mv"
+    if time_range not in ("a", "t", "w", "m"):
+        time_range = "a"
+
+    # Build the exact `o` value JM mobile API understands
+    if time_range != "a":
+        # JM mobile API only supports time-scoped rankings with popularity (`mv_t`, `mv_w`, `mv_m`)
+        effective_o = f"mv_{time_range}"
+        effective_time = time_range
+        effective_order = "mv"
+    else:
+        effective_o = order_by
+        effective_time = "a"
+        effective_order = order_by
+
+    effective_c = category
+    if sub_category and category and category != "0":
+        effective_c = f"{category}_{sub_category}"
 
     try:
-        result = _call_api(lambda c: c.categories_filter(
-            page=page,
-            time=time,
-            category=category,
-            order_by=order_by,
-        ))
+        def _run_filter(c):
+            if hasattr(c, "req_api") and hasattr(c, "append_params_to_url"):
+                from jmcomic.jm_toolkit import JmPageTool
+                params = {
+                    "page": page,
+                    "order": "",
+                    "c": effective_c,
+                    "o": effective_o,
+                }
+                url = c.append_params_to_url(getattr(c, "API_CATEGORIES_FILTER", "/categories/filter"), params)
+                resp = c.req_api(url)
+                return JmPageTool.parse_api_to_search_page(resp.model_data, page)
+            return c.categories_filter(
+                page=page,
+                time=effective_time,
+                category=effective_c,
+                order_by=effective_order,
+            )
+
+        result = _call_api(_run_filter)
 
         items = []
         for aid, info in result.content:
             items.append(_serialize_content_item(aid, info))
 
-        folders = []
-        try:
-            if hasattr(result, "iter_folder_id_name"):
-                for fid, fname in result.iter_folder_id_name():
-                    folders.append({"id": str(fid), "name": str(fname)})
-            elif hasattr(result, "folder_list") and isinstance(result.folder_list, list):
-                for f in result.folder_list:
-                    if isinstance(f, dict):
-                        folders.append({
-                            "id": str(f.get("FID", f.get("id", ""))),
-                            "name": str(f.get("name", "")),
-                        })
-        except Exception:
-            folders = []
-
         return json.dumps({
             "ok": True,
             "items": items,
-            "folders": folders,
             "total": result.total,
             "page": page,
+            "effective_order": effective_o,
+            "effective_category": effective_c,
         })
     except Exception as exc:
         return json.dumps({
@@ -674,51 +735,93 @@ def get_album_comments(payload: dict) -> str:
 
 
 def search(payload: dict) -> str:
-    """Search for comics by keyword.
+    """Search for comics by keyword/tag/author with working sort, date (year/month), and primary-category filtering.
 
     Payload keys:
         query    (str, required) -- search keyword or JM id
         page     (int, optional, default 1)
-        order_by (str, optional, default "mr")
-        time     (str, optional, default "a")
-        category (str, optional, default "all")
-        main_tag (int, optional, default 0)
-                 -- 0=站内, 1=作品, 2=作者, 3=标签, 4=演员
+        order_by (str, optional, default "mr") -- "mr", "mv", "tf", "mp", "old"
+        time     (str, optional, default "a")  -- "a"=all, "t"=today, "w"=week, "m"=month, "y"=this year
+        category (str, optional, default "0")  -- primary category slug ("0"/"all" = no filter)
+        main_tag (int, optional, default 0)    -- 0=站内, 1=作品, 2=作者, 3=标签, 4=演员
+        year     (int/str, optional)           -- explicit year filter (e.g. 2026)
+        month    (int/str, optional)           -- explicit month filter (1..12)
     """
+    import datetime
+
     query = (payload.get("query") or "").strip()
     if not query:
         return json.dumps({"ok": False, "error": "搜索关键词不能为空"})
 
-    page = int(payload.get("page", 1))
-    order_by = payload.get("order_by", "mr")
-    time = payload.get("time", "a")
-    category = payload.get("category", "all")
+    page = max(1, int(payload.get("page", 1)))
+    order_by = str(payload.get("order_by", "mr") or "mr").strip().lower()
+    if order_by not in ("mr", "mv", "tf", "mp", "old"):
+        order_by = "mr"
+    time_range = str(payload.get("time", "a") or "a").strip().lower()
+    category = str(payload.get("category", "0") or "0").strip()
+    if category == "doujin_cosplay":
+        category = "another_cosplay"
     main_tag = int(payload.get("main_tag", 0))
 
+    year = payload.get("year")
+    month = payload.get("month")
+    # JM mobile API `/search` ignores legacy `t` param and expects `y` (year) & `m` (month)
+    if (year is None or str(year).strip() == "") and time_range in ("t", "w", "m", "y"):
+        now = datetime.datetime.now()
+        year = now.year
+        if time_range in ("t", "w", "m"):
+            month = now.month
+
     try:
-        result = _call_api(lambda c: c.search(
-            search_query=query,
-            page=page,
-            main_tag=main_tag,
-            order_by=order_by,
-            time=time,
-            category=category,
-            sub_category=None,
-        ))
+        def _run_search(c):
+            if hasattr(c, "req_api") and hasattr(c, "append_params_to_url"):
+                from jmcomic.jm_toolkit import JmPageTool
+                from jmcomic.jm_entity import JmSearchPage
+                params = {
+                    "main_tag": main_tag,
+                    "search_query": query,
+                    "page": page,
+                    "o": order_by,
+                    "t": time_range,
+                }
+                if year is not None and str(year).strip():
+                    params["y"] = str(year).strip()
+                if month is not None and str(month).strip():
+                    params["m"] = str(month).strip()
+                url = c.append_params_to_url(getattr(c, "API_SEARCH", "/search"), params)
+                resp = c.req_api(url)
+                data = resp.model_data
+                if data.get("redirect_aid", None) is not None:
+                    aid = data.redirect_aid
+                    return JmSearchPage.wrap_single_album(c.get_album_detail(aid), page)
+                return JmPageTool.parse_api_to_search_page(data, page)
+            return c.search(
+                search_query=query,
+                page=page,
+                main_tag=main_tag,
+                order_by=order_by,
+                time=time_range,
+                category=category,
+                sub_category=None,
+            )
+
+        result = _call_api(_run_search)
+        is_single = bool(getattr(result, "is_single_album", False))
 
         items = []
+        raw_count = 0
         for aid, info in result.content:
-            items.append(_serialize_content_item(aid, info))
+            raw_count += 1
+            if is_single or _item_matches_category(info, category):
+                items.append(_serialize_content_item(aid, info))
 
         return json.dumps({
             "ok": True,
             "items": items,
+            "raw_count": raw_count,
             "total": result.total,
             "page": page,
-            # 搜索禁漫车号(纯数字ID)时站点会重定向到本子详情页，
-            # jmcomic 会用 wrap_single_album 包装成只含 1 个条目的搜索结果。
-            # 此种结果没有下一页，标记 single 让客户端停止无限滚动。
-            "single": bool(getattr(result, "is_single_album", False)),
+            "single": is_single,
         })
     except Exception as exc:
         return json.dumps({

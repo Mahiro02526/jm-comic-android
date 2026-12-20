@@ -364,6 +364,11 @@ class DownloadService : Service() {
                 chapterDirs = chapterDirs,
                 exportFormat = exportFormat,
                 perChapter = exportPerChapter,
+                isCancelled = { !coroutineContext.isActive },
+                onProgress = { exp ->
+                    val prevExp = progressMap[albumId] ?: DownloadProgress(albumId = albumId, title = title)
+                    updateProgress(albumId, prevExp.copy(chapterTitle = exp.message))
+                },
             )
         }
 
@@ -637,10 +642,10 @@ class DownloadService : Service() {
 
     private fun showCompleteNotification(albumId: String, title: String, exportFormat: String) {
         val text = when (exportFormat) {
-            EXPORT_CBZ -> "已保存离线并导出 CBZ 到 Downloads/JM"
-            EXPORT_ZIP -> "已保存离线并导出 ZIP 到 Downloads/JM"
-            EXPORT_PDF -> "已保存离线并导出 PDF 到 Downloads/JM"
-            EXPORT_EPUB -> "已保存离线并导出 EPUB 到 Downloads/JM"
+            EXPORT_CBZ -> "已保存离线并按章节导出 CBZ 至 Downloads/JM"
+            EXPORT_ZIP -> "已保存离线并按章节导出 ZIP 至 Downloads/JM"
+            EXPORT_PDF -> "已保存离线并按章节导出 PDF 至 Downloads/JM"
+            EXPORT_EPUB -> "已保存离线并按章节导出 EPUB 至 Downloads/JM"
             else -> "所选章节已保存到离线书架"
         }
         val notification = NotificationCompat.Builder(this, CHANNEL_ID)

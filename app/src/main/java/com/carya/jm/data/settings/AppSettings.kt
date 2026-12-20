@@ -339,9 +339,9 @@ object AppSettings {
             prefs().edit().putString(KEY_DEFAULT_DL_EXPORT_FORMAT, value).apply()
         }
 
-    /** 导出时按章节分别生成独立文件（而非整本合并为单个文件） */
+    /** 导出时按章节分别生成独立文件（默认开启，遵循 Mihon 分章结构避免多章节合并成巨型文件卡死） */
     var exportPerChapter: Boolean
-        get() = prefs().getBoolean(KEY_EXPORT_PER_CHAPTER, false)
+        get() = prefs().getBoolean(KEY_EXPORT_PER_CHAPTER, true)
         set(value) {
             prefs().edit().putBoolean(KEY_EXPORT_PER_CHAPTER, value).apply()
         }
@@ -531,7 +531,7 @@ object AppSettings {
         if (obj.has(KEY_DEFAULT_DL_IMAGE_FORMAT)) editor.putString(KEY_DEFAULT_DL_IMAGE_FORMAT, obj.optString(KEY_DEFAULT_DL_IMAGE_FORMAT, "original"))
         if (obj.has(KEY_DL_IMAGE_QUALITY)) editor.putInt(KEY_DL_IMAGE_QUALITY, obj.optInt(KEY_DL_IMAGE_QUALITY, 92).coerceIn(60, 100))
         if (obj.has(KEY_DEFAULT_DL_EXPORT_FORMAT)) editor.putString(KEY_DEFAULT_DL_EXPORT_FORMAT, obj.optString(KEY_DEFAULT_DL_EXPORT_FORMAT, "none"))
-        if (obj.has(KEY_EXPORT_PER_CHAPTER)) editor.putBoolean(KEY_EXPORT_PER_CHAPTER, obj.optBoolean(KEY_EXPORT_PER_CHAPTER, false))
+        if (obj.has(KEY_EXPORT_PER_CHAPTER)) editor.putBoolean(KEY_EXPORT_PER_CHAPTER, obj.optBoolean(KEY_EXPORT_PER_CHAPTER, true))
         if (obj.has(KEY_DL_WIFI_ONLY)) editor.putBoolean(KEY_DL_WIFI_ONLY, obj.optBoolean(KEY_DL_WIFI_ONLY, false))
         if (obj.has(KEY_DL_MAX_CONCURRENT)) editor.putInt(KEY_DL_MAX_CONCURRENT, obj.optInt(KEY_DL_MAX_CONCURRENT, 2).coerceIn(1, 3))
         if (obj.has(KEY_INCOGNITO_MODE)) editor.putBoolean(KEY_INCOGNITO_MODE, obj.optBoolean(KEY_INCOGNITO_MODE, false))

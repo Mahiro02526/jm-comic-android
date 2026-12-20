@@ -393,6 +393,8 @@ class CacheManager private constructor(private val cacheDir: File) {
             File(parent, "photos_raw"),
             File(parent, "photos_decoded"),
             File(parent, "photos_decoded_crop"),
+            File(parent, "local_extract"),
+            File(parent, "local_pdf"),
         )
     }
 

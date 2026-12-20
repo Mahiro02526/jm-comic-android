@@ -105,11 +105,18 @@ fun HomeScreen(
         }
     }
 
+    val headerCount = remember(showFilters, searchMode, state.hasSearched, state.category, state.isSearchQuery) {
+        when {
+            searchMode && state.hasSearched -> 4
+            showFilters -> if (state.category != "0" && !state.isSearchQuery) 5 else 4
+            else -> 1
+        }
+    }
     val coverUrls = remember(state.items) { state.items.map { it.coverUrl } }
     PreloadCovers(
         gridState = gridState,
         coverUrls = coverUrls,
-        headerCount = if (showFilters) 3 else 1,
+        headerCount = headerCount,
         columns = gridColumns,
     )
 
@@ -253,8 +260,46 @@ fun HomeScreen(
                 }
             }
 
-            // Search result sorting chips (when searching)
+            // Search result sorting, date & primary-category chips (when searching)
             if (searchMode && state.hasSearched) {
+                item(span = { GridItemSpan(maxLineSpan) }) {
+                    LazyRow(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        items(SEARCH_SORT_OPTIONS) { opt ->
+                            FilterChip(
+                                selected = state.orderBy == opt.key,
+                                onClick = { viewModel.setOrderBy(opt.key) },
+                                label = { Text(opt.label) },
+                                shape = RoundedCornerShape(20.dp),
+                                colors = FilterChipDefaults.filterChipColors(
+                                    selectedContainerColor = MaterialTheme.colorScheme.primary,
+                                    selectedLabelColor = MaterialTheme.colorScheme.onPrimary,
+                                ),
+                            )
+                        }
+                    }
+                }
+                item(span = { GridItemSpan(maxLineSpan) }) {
+                    LazyRow(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        items(TIME_FILTERS) { filter ->
+                            FilterChip(
+                                selected = state.time == filter.key,
+                                onClick = { viewModel.setTime(filter.key) },
+                                label = { Text(filter.label) },
+                                shape = RoundedCornerShape(20.dp),
+                                colors = FilterChipDefaults.filterChipColors(
+                                    selectedContainerColor = MaterialTheme.colorScheme.primary,
+                                    selectedLabelColor = MaterialTheme.colorScheme.onPrimary,
+                                ),
+                            )
+                        }
+                    }
+                }
                 item(span = { GridItemSpan(maxLineSpan) }) {
                     LazyRow(
                         modifier = Modifier
@@ -262,11 +307,11 @@ fun HomeScreen(
                             .padding(bottom = 4.dp),
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
-                        items(SEARCH_SORT_OPTIONS) { opt ->
+                        items(CATEGORY_FILTERS) { filter ->
                             FilterChip(
-                                selected = state.orderBy == opt.key,
-                                onClick = { viewModel.setSearchOrderBy(opt.key) },
-                                label = { Text(opt.label) },
+                                selected = state.category == filter.key,
+                                onClick = { viewModel.setCategory(filter.key) },
+                                label = { Text(filter.label) },
                                 shape = RoundedCornerShape(20.dp),
                                 colors = FilterChipDefaults.filterChipColors(
                                     selectedContainerColor = MaterialTheme.colorScheme.primary,
@@ -279,7 +324,28 @@ fun HomeScreen(
             }
 
             if (showFilters) {
-                // Time filter chips
+                // Sort / Popularity filter chips
+                item(span = { GridItemSpan(maxLineSpan) }) {
+                    LazyRow(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        items(SORT_OPTIONS) { opt ->
+                            FilterChip(
+                                selected = state.orderBy == opt.key,
+                                onClick = { viewModel.setOrderBy(opt.key) },
+                                label = { Text(opt.label) },
+                                shape = RoundedCornerShape(20.dp),
+                                colors = FilterChipDefaults.filterChipColors(
+                                    selectedContainerColor = MaterialTheme.colorScheme.primary,
+                                    selectedLabelColor = MaterialTheme.colorScheme.onPrimary,
+                                ),
+                            )
+                        }
+                    }
+                }
+
+                // Time / Date filter chips
                 item(span = { GridItemSpan(maxLineSpan) }) {
                     LazyRow(
                         modifier = Modifier.fillMaxWidth(),
@@ -300,27 +366,49 @@ fun HomeScreen(
                     }
                 }
 
-                // Category filter chips
+                // Primary category filter chips
                 item(span = { GridItemSpan(maxLineSpan) }) {
-                    Column {
+                    LazyRow(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        items(CATEGORY_FILTERS) { filter ->
+                            FilterChip(
+                                selected = state.category == filter.key,
+                                onClick = { viewModel.setCategory(filter.key) },
+                                label = { Text(filter.label) },
+                                shape = RoundedCornerShape(20.dp),
+                                colors = FilterChipDefaults.filterChipColors(
+                                    selectedContainerColor = MaterialTheme.colorScheme.primary,
+                                    selectedLabelColor = MaterialTheme.colorScheme.onPrimary,
+                                ),
+                            )
+                        }
+                    }
+                }
+
+                // Sub-category filter chips (when a primary category is active in filter mode)
+                if (state.category != "0" && !state.isSearchQuery) {
+                    item(span = { GridItemSpan(maxLineSpan) }) {
                         LazyRow(
-                            modifier = Modifier.fillMaxWidth(),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(bottom = 4.dp),
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
-                            items(CATEGORY_FILTERS) { filter ->
+                            items(SUB_CATEGORY_FILTERS) { sub ->
                                 FilterChip(
-                                    selected = state.category == filter.key,
-                                    onClick = { viewModel.setCategory(filter.key) },
-                                    label = { Text(filter.label) },
+                                    selected = state.subCategory == sub.key,
+                                    onClick = { viewModel.setSubCategory(sub.key) },
+                                    label = { Text(sub.label) },
                                     shape = RoundedCornerShape(20.dp),
                                     colors = FilterChipDefaults.filterChipColors(
-                                        selectedContainerColor = MaterialTheme.colorScheme.primary,
-                                        selectedLabelColor = MaterialTheme.colorScheme.onPrimary,
+                                        selectedContainerColor = MaterialTheme.colorScheme.secondary,
+                                        selectedLabelColor = MaterialTheme.colorScheme.onSecondary,
                                     ),
                                 )
                             }
                         }
-                        Spacer(modifier = Modifier.height(4.dp))
                     }
                 }
             }
