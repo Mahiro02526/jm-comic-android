@@ -4,20 +4,15 @@ import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.Service
-import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
-import android.graphics.BitmapFactory
-import android.graphics.Rect
-import android.graphics.pdf.PdfDocument
 import android.os.Build
-import android.os.Environment
 import android.os.IBinder
-import android.provider.MediaStore
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import com.carya.jm.data.model.Episode
+import com.carya.jm.data.network.NetworkManager
 import com.carya.jm.data.python.PythonService
 import com.carya.jm.data.settings.AppSettings
 import com.carya.jm.ui.reader.ImageDescrambler
@@ -42,11 +37,8 @@ import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
-import java.io.FileInputStream
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
-import java.util.zip.ZipEntry
-import java.util.zip.ZipOutputStream
 import kotlin.coroutines.coroutineContext
 
 /**
@@ -58,6 +50,7 @@ class DownloadService : Service() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val jobs = mutableMapOf<String, Job>()
     private val progressMap = ConcurrentHashMap<String, DownloadProgress>()
+    private val runningCount = AtomicInteger(0)
     private lateinit var notificationManager: NotificationManager
 
     override fun onCreate() {
@@ -90,9 +83,11 @@ class DownloadService : Service() {
                 val coverUrl = intent.getStringExtra(EXTRA_COVER_URL) ?: ""
                 val episodesJson = intent.getStringExtra(EXTRA_EPISODES) ?: "[]"
                 val exportFormat = intent.getStringExtra(EXTRA_EXPORT_FORMAT)
-                    ?: if (AppSettings.storeZipToDownloads) EXPORT_ZIP else EXPORT_NONE
+                    ?: AppSettings.defaultDownloadExportFormat
                 val imageFormat = intent.getStringExtra(EXTRA_IMAGE_FORMAT)
-                    ?: ImageDescrambler.TARGET_ORIGINAL
+                    ?: AppSettings.defaultDownloadImageFormat
+                val imageQuality = intent.getIntExtra(EXTRA_IMAGE_QUALITY, AppSettings.downloadImageQuality)
+                val exportPerChapter = intent.getBooleanExtra(EXTRA_EXPORT_PER_CHAPTER, AppSettings.exportPerChapter)
 
                 if (jobs.containsKey(albumId)) return START_NOT_STICKY
 
@@ -102,15 +97,43 @@ class DownloadService : Service() {
 
                 jobs[albumId] = scope.launch {
                     try {
-                        downloadSelectedChapters(
-                            albumId = albumId,
-                            title = title,
-                            author = author,
-                            coverUrl = coverUrl,
-                            episodesJson = episodesJson,
-                            exportFormat = exportFormat,
-                            imageFormat = imageFormat,
-                        )
+                        if (AppSettings.downloadWifiOnly && !NetworkManager.isOnWifi(applicationContext)) {
+                            throw IllegalStateException("已开启仅 Wi-Fi 下载，请连接 Wi-Fi 后重试")
+                        }
+
+                        // 尊重并发上限配置（排队等待空闲槽位）
+                        while (true) {
+                            val current = runningCount.get()
+                            if (current < AppSettings.downloadMaxConcurrent) {
+                                if (runningCount.compareAndSet(current, current + 1)) break
+                            }
+                            updateProgress(
+                                albumId,
+                                DownloadProgress(
+                                    albumId = albumId,
+                                    title = title,
+                                    coverUrl = coverUrl,
+                                    isDownloading = true,
+                                    chapterTitle = "排队等待下载槽位…",
+                                ),
+                            )
+                            delay(500)
+                        }
+                        try {
+                            downloadSelectedChapters(
+                                albumId = albumId,
+                                title = title,
+                                author = author,
+                                coverUrl = coverUrl,
+                                episodesJson = episodesJson,
+                                exportFormat = exportFormat,
+                                imageFormat = imageFormat,
+                                imageQuality = imageQuality,
+                                exportPerChapter = exportPerChapter,
+                            )
+                        } finally {
+                            runningCount.decrementAndGet()
+                        }
                     } catch (e: CancellationException) {
                         throw e
                     } catch (e: Exception) {
@@ -179,6 +202,8 @@ class DownloadService : Service() {
         episodesJson: String,
         exportFormat: String,
         imageFormat: String,
+        imageQuality: Int,
+        exportPerChapter: Boolean,
     ) {
         val episodes = parseEpisodes(JSONArray(episodesJson))
         if (episodes.isEmpty()) {
@@ -267,7 +292,7 @@ class DownloadService : Service() {
                         processedPaths,
                     )
                     if (work.isNotEmpty()) {
-                        processBatch(albumId, work, imageFormat, workerPool, processedPaths, processedCount)
+                        processBatch(albumId, work, imageFormat, imageQuality, workerPool, processedPaths, processedCount)
                     } else if (download.isCompleted) {
                         break
                     } else {
@@ -306,7 +331,7 @@ class DownloadService : Service() {
         )
         val leftover = collectPendingWork(descrambleMap, offlineDir, processedPaths)
         if (leftover.isNotEmpty()) {
-            processBatch(albumId, leftover, imageFormat, workerPool, processedPaths, processedCount)
+            processBatch(albumId, leftover, imageFormat, imageQuality, workerPool, processedPaths, processedCount)
         }
         worker.cancel()
 
@@ -318,7 +343,7 @@ class DownloadService : Service() {
             throw Exception("图片处理失败，请重试")
         }
 
-        // Phase 3: optional format export (CBZ / ZIP / PDF) to public Downloads/JM/
+        // Phase 3: optional format export (CBZ / ZIP / PDF / EPUB) to public Downloads/JM/
         if (exportFormat != EXPORT_NONE) {
             val cur = progressMap[albumId] ?: DownloadProgress(albumId = albumId, title = title)
             updateProgress(
@@ -332,20 +357,14 @@ class DownloadService : Service() {
                 val d = File(offlineDir, ep.id)
                 if (d.isDirectory) ep to d else null
             }
-            when (exportFormat) {
-                EXPORT_CBZ -> {
-                    val file = createArchive(chapterDirs, title, "cbz")
-                    saveFileToDownloads(file, title, "cbz", "application/vnd.comicbook+zip")
-                }
-                EXPORT_ZIP -> {
-                    val file = createArchive(chapterDirs, title, "zip")
-                    saveFileToDownloads(file, title, "zip", "application/zip")
-                }
-                EXPORT_PDF -> {
-                    val file = createPdf(chapterDirs, title)
-                    saveFileToDownloads(file, title, "pdf", "application/pdf")
-                }
-            }
+            ComicExporter.exportChaptersToDownloads(
+                context = applicationContext,
+                title = title,
+                author = author,
+                chapterDirs = chapterDirs,
+                exportFormat = exportFormat,
+                perChapter = exportPerChapter,
+            )
         }
 
         DownloadManager.get().addDownload(
@@ -478,6 +497,7 @@ class DownloadService : Service() {
         albumId: String,
         work: List<DescrambleWork>,
         imageFormat: String,
+        imageQuality: Int,
         pool: CoroutineDispatcher,
         processedPaths: MutableSet<String>,
         processedCount: AtomicInteger,
@@ -497,6 +517,7 @@ class DownloadService : Service() {
                                     outputPath = tmpFile.absolutePath,
                                     num = w.num,
                                     targetFormat = imageFormat,
+                                    quality = imageQuality,
                                 )
                             ) {
                                 rawFile.delete()
@@ -527,113 +548,6 @@ class DownloadService : Service() {
                 title = ep.optString("title"),
             )
         }
-
-    private fun sanitizeExportTitle(title: String): String {
-        val cleaned = title
-            .replace(Regex("[\\\\/:*?\"<>|]"), "_")
-            .replace("..", "_")
-            .trim('.', ' ')
-        return cleaned.ifEmpty { "comic" }
-    }
-
-    /** Create a ZIP or CBZ archive containing ONLY the selected chapters. */
-    private fun createArchive(
-        chapterDirs: List<Pair<Episode, File>>,
-        title: String,
-        ext: String,
-    ): File {
-        val downloadsDir = File(filesDir, "downloads").also { it.mkdirs() }
-        val safeTitle = sanitizeExportTitle(title)
-        val archiveFile = File(downloadsDir, "$safeTitle.$ext")
-
-        ZipOutputStream(archiveFile.outputStream().buffered()).use { zos ->
-            chapterDirs.forEachIndexed { idx, (ep, dir) ->
-                val folderName = if (chapterDirs.size == 1) {
-                    ""
-                } else {
-                    val safeEp = sanitizeExportTitle(ep.title.ifBlank { "Chapter_${ep.index}" })
-                    String.format("%03d_%s/", idx + 1, safeEp)
-                }
-                val images = dir.listFiles()
-                    ?.filter { it.isFile && it.extension.lowercase() in setOf("webp", "jpg", "jpeg", "png") }
-                    ?.sortedBy { it.name }
-                    ?: emptyList()
-                for (img in images) {
-                    zos.putNextEntry(ZipEntry(folderName + img.name))
-                    FileInputStream(img).use { fis -> fis.copyTo(zos) }
-                    zos.closeEntry()
-                }
-            }
-        }
-        return archiveFile
-    }
-
-    /** Create a multi-page PDF document containing ONLY the selected chapters (memory-safe streaming). */
-    private fun createPdf(
-        chapterDirs: List<Pair<Episode, File>>,
-        title: String,
-    ): File {
-        val downloadsDir = File(filesDir, "downloads").also { it.mkdirs() }
-        val safeTitle = sanitizeExportTitle(title)
-        val pdfFile = File(downloadsDir, "$safeTitle.pdf")
-
-        val pdf = PdfDocument()
-        var pageNumber = 1
-        try {
-            for ((_, dir) in chapterDirs) {
-                val images = dir.listFiles()
-                    ?.filter { it.isFile && it.extension.lowercase() in setOf("webp", "jpg", "jpeg", "png") }
-                    ?.sortedBy { it.name }
-                    ?: continue
-                for (img in images) {
-                    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-                    BitmapFactory.decodeFile(img.absolutePath, bounds)
-                    if (bounds.outWidth <= 0 || bounds.outHeight <= 0) continue
-
-                    // Cap page width at 1200px to keep PDF size & RAM bounded on mobile
-                    val maxWidth = 1200
-                    var sample = 1
-                    while (bounds.outWidth / (sample * 2) >= maxWidth) {
-                        sample *= 2
-                    }
-                    val decodeOpts = BitmapFactory.Options().apply { inSampleSize = sample }
-                    val bmp = BitmapFactory.decodeFile(img.absolutePath, decodeOpts) ?: continue
-                    try {
-                        val pageW = bmp.width.coerceAtMost(maxWidth)
-                        val pageH = ((bmp.height.toFloat() / bmp.width.toFloat()) * pageW).toInt().coerceAtLeast(1)
-                        val pageInfo = PdfDocument.PageInfo.Builder(pageW, pageH, pageNumber++).create()
-                        val page = pdf.startPage(pageInfo)
-                        page.canvas.drawBitmap(bmp, null, Rect(0, 0, pageW, pageH), null)
-                        pdf.finishPage(page)
-                    } finally {
-                        bmp.recycle()
-                    }
-                }
-            }
-            pdfFile.outputStream().buffered().use { out ->
-                pdf.writeTo(out)
-            }
-        } finally {
-            pdf.close()
-        }
-        return pdfFile
-    }
-
-    private fun saveFileToDownloads(file: File, title: String, ext: String, mimeType: String) {
-        val safeTitle = sanitizeExportTitle(title)
-        val values = ContentValues().apply {
-            put(MediaStore.MediaColumns.DISPLAY_NAME, "$safeTitle.$ext")
-            put(MediaStore.MediaColumns.MIME_TYPE, mimeType)
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/JM")
-            }
-        }
-        val collection = MediaStore.Downloads.EXTERNAL_CONTENT_URI
-        val uri = contentResolver.insert(collection, values) ?: return
-        contentResolver.openOutputStream(uri)?.use { out ->
-            FileInputStream(file).use { fis -> fis.copyTo(out) }
-        }
-    }
 
     // ---- Notifications ----------------------------------------------------
 
@@ -726,6 +640,7 @@ class DownloadService : Service() {
             EXPORT_CBZ -> "已保存离线并导出 CBZ 到 Downloads/JM"
             EXPORT_ZIP -> "已保存离线并导出 ZIP 到 Downloads/JM"
             EXPORT_PDF -> "已保存离线并导出 PDF 到 Downloads/JM"
+            EXPORT_EPUB -> "已保存离线并导出 EPUB 到 Downloads/JM"
             else -> "所选章节已保存到离线书架"
         }
         val notification = NotificationCompat.Builder(this, CHANNEL_ID)
@@ -769,11 +684,14 @@ class DownloadService : Service() {
         const val EXTRA_EPISODES = "episodes"
         const val EXTRA_EXPORT_FORMAT = "exportFormat"
         const val EXTRA_IMAGE_FORMAT = "imageFormat"
+        const val EXTRA_IMAGE_QUALITY = "imageQuality"
+        const val EXTRA_EXPORT_PER_CHAPTER = "exportPerChapter"
 
-        const val EXPORT_NONE = "none"
-        const val EXPORT_CBZ = "cbz"
-        const val EXPORT_ZIP = "zip"
-        const val EXPORT_PDF = "pdf"
+        const val EXPORT_NONE = ComicExporter.EXPORT_NONE
+        const val EXPORT_CBZ = ComicExporter.EXPORT_CBZ
+        const val EXPORT_ZIP = ComicExporter.EXPORT_ZIP
+        const val EXPORT_PDF = ComicExporter.EXPORT_PDF
+        const val EXPORT_EPUB = ComicExporter.EXPORT_EPUB
 
         private const val PROGRESS_POLL_MS = 400L
         private const val FINISH_RETAIN_MS = 3000L
@@ -788,8 +706,10 @@ class DownloadService : Service() {
             author: String,
             coverUrl: String,
             episodes: List<Episode>,
-            exportFormat: String = if (AppSettings.storeZipToDownloads) EXPORT_ZIP else EXPORT_NONE,
-            imageFormat: String = ImageDescrambler.TARGET_ORIGINAL,
+            exportFormat: String = AppSettings.defaultDownloadExportFormat,
+            imageFormat: String = AppSettings.defaultDownloadImageFormat,
+            imageQuality: Int = AppSettings.downloadImageQuality,
+            exportPerChapter: Boolean = AppSettings.exportPerChapter,
         ) {
             val episodesJson = JSONArray().apply {
                 episodes.forEach { ep ->
@@ -810,6 +730,8 @@ class DownloadService : Service() {
                 putExtra(EXTRA_EPISODES, episodesJson)
                 putExtra(EXTRA_EXPORT_FORMAT, exportFormat)
                 putExtra(EXTRA_IMAGE_FORMAT, imageFormat)
+                putExtra(EXTRA_IMAGE_QUALITY, imageQuality)
+                putExtra(EXTRA_EXPORT_PER_CHAPTER, exportPerChapter)
             }
             ContextCompat.startForegroundService(context, intent)
         }

@@ -3,6 +3,7 @@ package com.carya.jm.data.download
 import android.content.Context
 import android.provider.MediaStore
 import com.carya.jm.data.model.Episode
+import com.carya.jm.ui.reader.ImageDescrambler
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -96,7 +97,7 @@ class DownloadManager private constructor(private val context: Context) {
                 dir.listFiles()?.forEach { sub ->
                     if (sub.isDirectory) {
                         val hasImg = sub.listFiles()?.any { f ->
-                            f.isFile && f.extension.lowercase() in setOf("webp", "jpg", "jpeg", "png")
+                            ImageDescrambler.isSupportedImageFile(f)
                         } == true
                         if (hasImg) result.add(sub.name)
                     }
@@ -116,7 +117,7 @@ class DownloadManager private constructor(private val context: Context) {
                 dir.listFiles()?.forEach { sub ->
                     if (sub.isDirectory) {
                         count += sub.listFiles()?.count { f ->
-                            f.isFile && f.extension.lowercase() in setOf("webp", "jpg", "jpeg", "png")
+                            ImageDescrambler.isSupportedImageFile(f)
                         } ?: 0
                     }
                 }
@@ -200,7 +201,7 @@ class DownloadManager private constructor(private val context: Context) {
         if (comic != null) {
             val downloadsDir = File(context.filesDir, "downloads")
             val safe = sanitizeFileName(comic.title)
-            listOf("zip", "cbz", "pdf").forEach { ext ->
+            listOf("zip", "cbz", "pdf", "epub").forEach { ext ->
                 safeChild(downloadsDir, "$safe.$ext").delete()
                 deleteExportFromMediaStore("$safe.$ext")
             }
@@ -219,7 +220,7 @@ class DownloadManager private constructor(private val context: Context) {
         val downloadsDir = File(context.filesDir, "downloads")
         for (comic in toRemove) {
             val safe = sanitizeFileName(comic.title)
-            listOf("zip", "cbz", "pdf").forEach { ext ->
+            listOf("zip", "cbz", "pdf", "epub").forEach { ext ->
                 safeChild(downloadsDir, "$safe.$ext").delete()
                 deleteExportFromMediaStore("$safe.$ext")
             }

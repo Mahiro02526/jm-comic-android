@@ -925,11 +925,11 @@ private fun ChapterDownloadSheet(
         mutableStateOf(if (undownloaded.isNotEmpty()) undownloaded else episodes.map { it.id }.toSet())
     }
     var exportFormat by remember {
-        mutableStateOf(
-            if (AppSettings.storeZipToDownloads) DownloadService.EXPORT_ZIP else DownloadService.EXPORT_NONE
-        )
+        mutableStateOf(AppSettings.defaultDownloadExportFormat)
     }
-    var imageFormat by remember { mutableStateOf(ImageDescrambler.TARGET_ORIGINAL) }
+    var imageFormat by remember {
+        mutableStateOf(AppSettings.defaultDownloadImageFormat)
+    }
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -1044,6 +1044,7 @@ private fun ChapterDownloadSheet(
                     DownloadService.EXPORT_CBZ to "CBZ",
                     DownloadService.EXPORT_ZIP to "ZIP",
                     DownloadService.EXPORT_PDF to "PDF",
+                    DownloadService.EXPORT_EPUB to "EPUB",
                 ).forEach { (key, label) ->
                     FilterChip(
                         selected = exportFormat == key,

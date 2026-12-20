@@ -51,6 +51,7 @@ data class PhotoImageInfo(
     val filename: String,
     val scrambleNum: Int,
     val cached: Boolean,
+    val url: String = "",
 )
 
 /** Chapter metadata returned by get_photo_info (no images downloaded yet). */
@@ -160,6 +161,7 @@ fun parsePhotoInfo(response: JSONObject): PhotoInfo? {
             filename = img.optString("filename", ""),
             scrambleNum = img.optInt("num", 0),
             cached = img.optBoolean("cached", false),
+            url = img.optString("url", ""),
         )
     }
     return PhotoInfo(

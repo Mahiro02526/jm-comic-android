@@ -36,15 +36,20 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowLeft
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.ArrowDropDown
 import androidx.compose.material.icons.filled.ArrowDropUp
+import androidx.compose.material.icons.filled.Pause
+import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Tune
+import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -98,9 +103,14 @@ import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.viewmodel.compose.viewModel
 import coil.compose.AsyncImage
+import coil.request.ImageRequest
 import com.carya.jm.data.model.Episode
 import com.carya.jm.data.settings.AppSettings
+import com.carya.jm.ui.components.ShimmerBox
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import java.io.File
 import kotlin.math.roundToInt
 
 /** Hook registered while ReaderScreen is active so MainActivity can forward volume-key events. */
@@ -129,14 +139,20 @@ fun ReaderScreen(
     )
     val state by viewModel.state.collectAsState()
     val readerMode by AppSettings.readerModeFlow.collectAsState()
+    val incognitoMode by AppSettings.incognitoModeFlow.collectAsState()
     var keepScreenOn by remember { mutableStateOf(AppSettings.readerKeepScreenOn) }
     var volumeKeyNav by remember { mutableStateOf(AppSettings.readerVolumeKeyNav) }
+    var autoScrolling by remember { mutableStateOf(false) }
+    var autoScrollSpeed by remember { mutableFloatStateOf(AppSettings.readerAutoScrollSpeed) }
+    var readerBrightness by remember { mutableFloatStateOf(AppSettings.readerBrightness) }
+    var warmFilter by remember { mutableFloatStateOf(AppSettings.readerWarmFilter) }
+    var cropMargins by remember { mutableStateOf(AppSettings.readerCropMargins) }
 
     val scope = rememberCoroutineScope()
 
-    // ---- Immersive mode + keep screen on -----------------------------------
+    // ---- Immersive mode + keep screen on + custom brightness ---------------
     val view = LocalView.current
-    DisposableEffect(keepScreenOn) {
+    DisposableEffect(keepScreenOn, readerBrightness) {
         val window = (view.context as? Activity)?.window
         val controller = window?.let { WindowInsetsControllerCompat(it, view) }
         controller?.hide(WindowInsetsCompat.Type.systemBars())
@@ -148,11 +164,25 @@ fun ReaderScreen(
         } else {
             window?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         }
+        window?.let { w ->
+            val attrs = w.attributes
+            attrs.screenBrightness = if (readerBrightness < 0f) {
+                WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE
+            } else {
+                readerBrightness.coerceIn(0.05f, 1.0f)
+            }
+            w.attributes = attrs
+        }
 
         onDispose {
-            window?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            window?.let { w ->
+                w.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                val attrs = w.attributes
+                attrs.screenBrightness = WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE
+                w.attributes = attrs
+                WindowCompat.setDecorFitsSystemWindows(w, true)
+            }
             controller?.show(WindowInsetsCompat.Type.systemBars())
-            window?.let { WindowCompat.setDecorFitsSystemWindows(it, true) }
         }
     }
 
@@ -217,6 +247,27 @@ fun ReaderScreen(
                         viewModel.updateVisibleIndex(clamped)
                     }
                 }
+        }
+    }
+
+    // Webtoon smooth auto-scroll loop (vertical mode only, pauses when menus/zoom active)
+    LaunchedEffect(autoScrolling, autoScrollSpeed, readerMode, uiVisible, showSettingsSheet, showChapterSheet, zoomScale) {
+        if (autoScrolling &&
+            readerMode == AppSettings.READER_VERTICAL &&
+            !uiVisible &&
+            !showSettingsSheet &&
+            !showChapterSheet &&
+            zoomScale <= 1.05f
+        ) {
+            while (isActive) {
+                val pxPerTick = autoScrollSpeed * 3.8f
+                val consumed = listState.scrollBy(pxPerTick)
+                if (consumed < 0.1f && !listState.canScrollForward) {
+                    autoScrolling = false
+                    break
+                }
+                delay(16L)
+            }
         }
     }
 
@@ -449,6 +500,15 @@ fun ReaderScreen(
             }
         }
 
+        // ---- Warm eye-care filter overlay (non-interactive passthrough) ----
+        if (warmFilter > 0.01f) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(Color(0xFFFF9800).copy(alpha = warmFilter)),
+            )
+        }
+
         // ---- Top app bar (animated) ---------------------------------------
         AnimatedVisibility(
             visible = uiVisible && !state.isLoading && state.error == null,
@@ -480,6 +540,43 @@ fun ReaderScreen(
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.weight(1f),
                     )
+                    if (incognitoMode) {
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            color = Color.White.copy(alpha = 0.18f),
+                            modifier = Modifier.padding(end = 4.dp),
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Filled.VisibilityOff,
+                                    contentDescription = "无痕模式",
+                                    tint = Color.White,
+                                    modifier = Modifier.size(12.dp),
+                                )
+                                Spacer(modifier = Modifier.width(3.dp))
+                                Text(
+                                    text = "无痕",
+                                    color = Color.White,
+                                    style = MaterialTheme.typography.labelSmall,
+                                )
+                            }
+                        }
+                    }
+                    if (readerMode == AppSettings.READER_VERTICAL) {
+                        IconButton(onClick = {
+                            autoScrolling = !autoScrolling
+                            if (autoScrolling) uiVisible = false
+                        }) {
+                            Icon(
+                                imageVector = if (autoScrolling) Icons.Filled.Pause else Icons.Filled.PlayArrow,
+                                contentDescription = if (autoScrolling) "暂停自动滚动" else "开始自动滚动",
+                                tint = Color.White,
+                            )
+                        }
+                    }
                     if (state.episodes.size > 1) {
                         IconButton(onClick = { showChapterSheet = true }) {
                             Icon(
@@ -633,8 +730,36 @@ fun ReaderScreen(
             }
         }
 
-        // ---- Always-visible subtle progress bar + corner page pill when UI hidden ----
+        // ---- Always-visible subtle progress bar + corner pills when UI hidden ----
         if (!uiVisible && !state.isLoading && state.error == null && totalPages > 0) {
+            if (autoScrolling && readerMode == AppSettings.READER_VERTICAL) {
+                Surface(
+                    onClick = { autoScrolling = false },
+                    shape = RoundedCornerShape(14.dp),
+                    color = Color.Black.copy(alpha = 0.65f),
+                    modifier = Modifier
+                        .align(Alignment.BottomStart)
+                        .padding(start = 12.dp, bottom = 14.dp),
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.Pause,
+                            contentDescription = "暂停自动滚动",
+                            tint = Color.White,
+                            modifier = Modifier.size(14.dp),
+                        )
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text(
+                            text = "自动滚动中",
+                            color = Color.White.copy(alpha = 0.9f),
+                            style = MaterialTheme.typography.labelSmall,
+                        )
+                    }
+                }
+            }
             Surface(
                 shape = RoundedCornerShape(12.dp),
                 color = Color.Black.copy(alpha = 0.55f),
@@ -682,7 +807,16 @@ fun ReaderScreen(
             readerMode = readerMode,
             keepScreenOn = keepScreenOn,
             volumeKeyNav = volumeKeyNav,
-            onSelectMode = { AppSettings.readerMode = it },
+            autoScrolling = autoScrolling,
+            autoScrollSpeed = autoScrollSpeed,
+            brightness = readerBrightness,
+            warmFilter = warmFilter,
+            cropMargins = cropMargins,
+            incognitoMode = incognitoMode,
+            onSelectMode = {
+                AppSettings.readerMode = it
+                if (it != AppSettings.READER_VERTICAL) autoScrolling = false
+            },
             onToggleKeepScreenOn = {
                 keepScreenOn = it
                 AppSettings.readerKeepScreenOn = it
@@ -690,6 +824,33 @@ fun ReaderScreen(
             onToggleVolumeKeyNav = {
                 volumeKeyNav = it
                 AppSettings.readerVolumeKeyNav = it
+            },
+            onToggleAutoScroll = {
+                autoScrolling = it
+                if (it) {
+                    showSettingsSheet = false
+                    uiVisible = false
+                }
+            },
+            onAutoScrollSpeedChange = {
+                autoScrollSpeed = it
+                AppSettings.readerAutoScrollSpeed = it
+            },
+            onBrightnessChange = {
+                readerBrightness = it
+                AppSettings.readerBrightness = it
+            },
+            onWarmFilterChange = {
+                warmFilter = it
+                AppSettings.readerWarmFilter = it
+            },
+            onToggleCropMargins = {
+                cropMargins = it
+                AppSettings.readerCropMargins = it
+                viewModel.reloadCurrentChapterPreservingPage()
+            },
+            onToggleIncognito = {
+                AppSettings.incognitoMode = it
             },
             onDismiss = { showSettingsSheet = false },
         )
@@ -705,22 +866,26 @@ private fun ReaderPageItem(
     when (imgState) {
         is ReaderImageState.Loading -> {
             Box(
-                modifier = (if (fillMaxSize) Modifier.fillMaxSize() else Modifier
+                modifier = if (fillMaxSize) Modifier.fillMaxSize() else Modifier
                     .fillMaxWidth()
-                    .aspectRatio(imgState.aspectRatio))
-                    .background(Color(0xFF141414)),
+                    .aspectRatio(imgState.aspectRatio),
                 contentAlignment = Alignment.Center,
             ) {
+                ShimmerBox(
+                    modifier = Modifier.fillMaxSize(),
+                    baseColor = Color(0xFF141414),
+                    highlightColor = Color(0xFF23262A),
+                )
                 Column(horizontalAlignment = Alignment.CenterHorizontally) {
                     CircularProgressIndicator(
-                        color = Color.White.copy(alpha = 0.5f),
+                        color = Color.White.copy(alpha = 0.55f),
                         strokeWidth = 2.dp,
                         modifier = Modifier.size(28.dp),
                     )
                     Spacer(modifier = Modifier.height(6.dp))
                     Text(
                         text = "${imgState.index + 1}",
-                        color = Color.White.copy(alpha = 0.35f),
+                        color = Color.White.copy(alpha = 0.4f),
                         style = MaterialTheme.typography.labelSmall,
                     )
                 }
@@ -728,8 +893,14 @@ private fun ReaderPageItem(
         }
 
         is ReaderImageState.Ready -> {
+            val ctx = LocalContext.current
             AsyncImage(
-                model = imgState.path,
+                model = remember(imgState.path) {
+                    ImageRequest.Builder(ctx)
+                        .data(File(imgState.path))
+                        .crossfade(false)
+                        .build()
+                },
                 contentDescription = null,
                 contentScale = if (fillMaxSize) ContentScale.Fit else ContentScale.FillWidth,
                 modifier = if (fillMaxSize) {
@@ -820,9 +991,21 @@ private fun ReaderSettingsSheet(
     readerMode: String,
     keepScreenOn: Boolean,
     volumeKeyNav: Boolean,
+    autoScrolling: Boolean,
+    autoScrollSpeed: Float,
+    brightness: Float,
+    warmFilter: Float,
+    cropMargins: Boolean,
+    incognitoMode: Boolean,
     onSelectMode: (String) -> Unit,
     onToggleKeepScreenOn: (Boolean) -> Unit,
     onToggleVolumeKeyNav: (Boolean) -> Unit,
+    onToggleAutoScroll: (Boolean) -> Unit,
+    onAutoScrollSpeedChange: (Float) -> Unit,
+    onBrightnessChange: (Float) -> Unit,
+    onWarmFilterChange: (Float) -> Unit,
+    onToggleCropMargins: (Boolean) -> Unit,
+    onToggleIncognito: (Boolean) -> Unit,
     onDismiss: () -> Unit,
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
@@ -843,6 +1026,7 @@ private fun ReaderSettingsSheet(
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
+                    .verticalScroll(rememberScrollState())
                     .padding(
                         start = 20.dp,
                         end = 20.dp,
@@ -857,7 +1041,7 @@ private fun ReaderSettingsSheet(
                     fontWeight = FontWeight.Bold,
                     color = MaterialTheme.colorScheme.onSurface,
                 )
-                Spacer(modifier = Modifier.height(16.dp))
+                Spacer(modifier = Modifier.height(14.dp))
                 Text(
                     text = "阅读方向",
                     style = MaterialTheme.typography.labelLarge,
@@ -884,7 +1068,128 @@ private fun ReaderSettingsSheet(
                         )
                     }
                 }
-                Spacer(modifier = Modifier.height(16.dp))
+
+                // 自动滚动（条漫模式）
+                if (readerMode == AppSettings.READER_VERTICAL) {
+                    Spacer(modifier = Modifier.height(14.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("条漫自动滚动", color = MaterialTheme.colorScheme.onSurface)
+                            Text(
+                                "当前速度：${String.format("%.1f", autoScrollSpeed)}x",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                        Switch(checked = autoScrolling, onCheckedChange = onToggleAutoScroll)
+                    }
+                    Slider(
+                        value = autoScrollSpeed,
+                        onValueChange = onAutoScrollSpeedChange,
+                        valueRange = 0.3f..4.0f,
+                        colors = SliderDefaults.colors(
+                            thumbColor = Color.White,
+                            activeTrackColor = Color.White,
+                            inactiveTrackColor = Color.White.copy(alpha = 0.25f),
+                        ),
+                    )
+                }
+
+                // 自定义阅读亮度
+                Spacer(modifier = Modifier.height(10.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Text(
+                        text = if (brightness < 0f) "亮度：跟随系统" else "亮度：${(brightness * 100).roundToInt()}%",
+                        color = MaterialTheme.colorScheme.onSurface,
+                    )
+                    if (brightness >= 0f) {
+                        TextButton(onClick = { onBrightnessChange(-1f) }) {
+                            Text("跟随系统", color = Color.White)
+                        }
+                    }
+                }
+                Slider(
+                    value = if (brightness < 0f) 0.5f else brightness,
+                    onValueChange = onBrightnessChange,
+                    valueRange = 0.05f..1.0f,
+                    colors = SliderDefaults.colors(
+                        thumbColor = Color.White,
+                        activeTrackColor = Color.White,
+                        inactiveTrackColor = Color.White.copy(alpha = 0.25f),
+                    ),
+                )
+
+                // 护眼暖色滤镜
+                Spacer(modifier = Modifier.height(6.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Text(
+                        text = "护眼暖色滤镜：${if (warmFilter <= 0.01f) "关闭" else "${((warmFilter / 0.45f) * 100).roundToInt()}%"}",
+                        color = MaterialTheme.colorScheme.onSurface,
+                    )
+                    if (warmFilter > 0.01f) {
+                        TextButton(onClick = { onWarmFilterChange(0f) }) {
+                            Text("关闭", color = Color.White)
+                        }
+                    }
+                }
+                Slider(
+                    value = warmFilter,
+                    onValueChange = onWarmFilterChange,
+                    valueRange = 0f..0.45f,
+                    colors = SliderDefaults.colors(
+                        thumbColor = Color(0xFFFFB74D),
+                        activeTrackColor = Color(0xFFFFB74D),
+                        inactiveTrackColor = Color.White.copy(alpha = 0.25f),
+                    ),
+                )
+
+                Spacer(modifier = Modifier.height(10.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("自动裁切页面白边", color = MaterialTheme.colorScheme.onSurface)
+                        Text(
+                            "智能裁切漫画左右多余纯白边距（复用本地缓存）",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    Switch(checked = cropMargins, onCheckedChange = onToggleCropMargins)
+                }
+
+                Spacer(modifier = Modifier.height(10.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("无痕阅读模式", color = MaterialTheme.colorScheme.onSurface)
+                        Text(
+                            "开启后不记录观看历史与阅读页码进度",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    Switch(checked = incognitoMode, onCheckedChange = onToggleIncognito)
+                }
+
+                Spacer(modifier = Modifier.height(10.dp))
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
@@ -900,7 +1205,8 @@ private fun ReaderSettingsSheet(
                     }
                     Switch(checked = keepScreenOn, onCheckedChange = onToggleKeepScreenOn)
                 }
-                Spacer(modifier = Modifier.height(12.dp))
+
+                Spacer(modifier = Modifier.height(10.dp))
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,

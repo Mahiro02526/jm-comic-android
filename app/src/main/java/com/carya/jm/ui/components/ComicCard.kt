@@ -25,7 +25,12 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import coil.compose.AsyncImage
+import coil.compose.AsyncImagePainter
 import coil.request.ImageRequest
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 
 /** A comic card showing cover image, title, and author. Used in grid layouts. */
 @Composable
@@ -58,6 +63,10 @@ fun ComicCard(
                 contentAlignment = Alignment.Center,
             ) {
                 if (coverUrl.isNotBlank()) {
+                    var loaded by remember(coverUrl) { mutableStateOf(false) }
+                    if (!loaded) {
+                        ShimmerBox(modifier = Modifier.fillMaxSize())
+                    }
                     AsyncImage(
                         model = ImageRequest.Builder(context)
                             .data(coverUrl)
@@ -66,6 +75,11 @@ fun ComicCard(
                             .build(),
                         contentDescription = title,
                         contentScale = ContentScale.Crop,
+                        onState = { st ->
+                            if (st is AsyncImagePainter.State.Success || st is AsyncImagePainter.State.Error) {
+                                loaded = true
+                            }
+                        },
                         modifier = Modifier.fillMaxSize(),
                     )
                 } else {
@@ -136,6 +150,10 @@ fun ComicRowItem(
             contentAlignment = Alignment.Center,
         ) {
             if (coverUrl.isNotBlank()) {
+                var loaded by remember(coverUrl) { mutableStateOf(false) }
+                if (!loaded) {
+                    ShimmerBox(modifier = Modifier.fillMaxSize())
+                }
                 AsyncImage(
                     model = ImageRequest.Builder(LocalContext.current)
                         .data(coverUrl)
@@ -143,6 +161,11 @@ fun ComicRowItem(
                         .build(),
                     contentDescription = title,
                     contentScale = ContentScale.Crop,
+                    onState = { st ->
+                        if (st is AsyncImagePainter.State.Success || st is AsyncImagePainter.State.Error) {
+                            loaded = true
+                        }
+                    },
                     modifier = Modifier.fillMaxSize(),
                 )
             }

@@ -62,37 +62,179 @@ _jm_client = None   # JmApiClient / JmHtmlClient instance
 _username = None    # str -- stored locally because JmApiClient.login() doesn't set _username
 _user_info = {}     # dict -- user info captured from the login response
 _best_domain = None  # str -- best API domain picked by test_domains(), applied to all clients
+_image_cdn = None    # str -- preferred image CDN domain (if configured)
 _proxy_url = None    # str -- optional user-configured HTTP/SOCKS5 proxy URL
+_routing_mode = "auto"  # auto | direct | proxy_all | split_api_proxy | split_img_proxy | manual
+_doh_enabled = False
+_doh_url = "https://cloudflare-dns.com/dns-query"
+_http2_enabled = True
+_doh_cache = {}      # {host: (ip_str, expires_ts)}
+_doh_lock = threading.Lock()
+_state_lock = threading.RLock()
 
 
 _PROXY_RE = re.compile(r"^(https?|socks5h?)://[^\s]+$", re.IGNORECASE)
+_DOH_URL_RE = re.compile(r"^https://[^\s]+$", re.IGNORECASE)
+_IMAGE_CDN_HOST_RE = re.compile(r"^cdn-msp\d*\.(?:jmapi|jmdanjon|18comic|jmcomic)[a-z0-9.-]*$", re.IGNORECASE)
+
+
+def _should_proxy_api() -> bool:
+    if not _proxy_url:
+        return False
+    return _routing_mode in ("proxy_all", "split_api_proxy")
+
+
+def _should_proxy_images() -> bool:
+    if not _proxy_url:
+        return False
+    return _routing_mode in ("proxy_all", "split_img_proxy")
+
+
+def _rewrite_image_url(url: str) -> str:
+    """Rewrite a JM image/cover URL host to the preferred Image CDN when configured."""
+    if not url or not _image_cdn or not _is_valid_public_domain(_image_cdn):
+        return url
+    try:
+        from urllib.parse import urlsplit, urlunsplit
+        parts = urlsplit(url)
+        if parts.hostname and _IMAGE_CDN_HOST_RE.match(parts.hostname):
+            netloc = _image_cdn if parts.port is None else f"{_image_cdn}:{parts.port}"
+            return urlunsplit((parts.scheme, netloc, parts.path, parts.query, parts.fragment))
+    except Exception:
+        pass
+    return url
+
+
+def _resolve_via_doh(hostname: str, doh_url: str = None, timeout: float = 3.5):
+    """Resolve a public hostname to an IPv4 address using DoH (DNS-JSON)."""
+    import time
+    host = (hostname or "").strip().lower()
+    if not host or not _is_valid_public_domain(host):
+        return None
+    endpoint = (doh_url or _doh_url or "").strip()
+    if not _DOH_URL_RE.match(endpoint):
+        return None
+
+    now = time.time()
+    cache_key = (endpoint, host)
+    with _doh_lock:
+        cached = _doh_cache.get(cache_key)
+        if cached and cached[1] > now:
+            return cached[0]
+
+    try:
+        from curl_cffi import requests as cffi_requests
+        resp = cffi_requests.get(
+            endpoint,
+            params={"name": host, "type": "A"},
+            headers={"Accept": "application/dns-json"},
+            timeout=timeout,
+        )
+        if resp.status_code == 200:
+            data = resp.json()
+            for ans in (data.get("Answer") or []):
+                if isinstance(ans, dict) and ans.get("type") == 1:
+                    ip_str = str(ans.get("data", "")).strip()
+                    try:
+                        ipaddress.ip_address(ip_str)
+                        with _doh_lock:
+                            _doh_cache[cache_key] = (ip_str, now + 300)
+                        return ip_str
+                    except ValueError:
+                        continue
+    except Exception:
+        pass
+    return None
+
+
+def _build_curl_resolve_list(domains) -> list:
+    """Build CURLOPT_RESOLVE entries ('host:443:ip') when DoH is enabled."""
+    if not _doh_enabled or _should_proxy_api():
+        return []
+    entries = []
+    seen = set()
+    for d in domains or []:
+        host = str(d or "").strip().lower()
+        if not host or host in seen or not _is_valid_public_domain(host):
+            continue
+        seen.add(host)
+        ip = _resolve_via_doh(host)
+        if ip:
+            entries.append(f"{host}:443:{ip}")
+    return entries
+
+
+def _apply_network_meta(meta: dict, use_proxy: bool, target_domains=None):
+    """Apply HTTP/2 connection reuse, DoH CURLOPT_RESOLVE, and proxy settings onto postman meta_data."""
+    if not isinstance(meta, dict):
+        return
+    proxies = {"http": _proxy_url, "https": _proxy_url} if (use_proxy and _proxy_url) else None
+    if proxies:
+        meta["proxies"] = proxies
+    else:
+        meta.pop("proxies", None)
+
+    # Configure HTTP/2 + DoH CURLOPT_RESOLVE on curl_cffi postman
+    try:
+        from curl_cffi.const import CurlHttpVersion, CurlOpt
+        curl_opts = dict(meta.get("curl_options") or {})
+        if _http2_enabled:
+            curl_opts[CurlOpt.HTTP_VERSION] = CurlHttpVersion.V2_0
+        else:
+            curl_opts[CurlOpt.HTTP_VERSION] = CurlHttpVersion.V1_1
+
+        resolves = _build_curl_resolve_list(target_domains)
+        if resolves:
+            curl_opts[CurlOpt.RESOLVE] = resolves
+        else:
+            curl_opts.pop(CurlOpt.RESOLVE, None)
+
+        meta["curl_options"] = curl_opts
+    except Exception:
+        pass
 
 
 def _apply_proxy(option=None, client=None):
-    """Apply user-configured proxy (or clear it) on jmcomic option/client."""
-    proxies = {"http": _proxy_url, "https": _proxy_url} if _proxy_url else None
+    """Apply user-configured routing/proxy, HTTP/2, and DoH settings on jmcomic option/client."""
+    use_proxy = _should_proxy_api()
+    target_domains = []
+    if _best_domain:
+        target_domains.append(_best_domain)
+    if _image_cdn:
+        target_domains.append(_image_cdn)
+
     if option is not None:
         try:
             meta = option.client.postman.meta_data
-            if proxies:
-                meta["proxies"] = proxies
-            else:
-                meta.pop("proxies", None)
+            _apply_network_meta(meta, use_proxy=use_proxy, target_domains=target_domains)
         except Exception:
             pass
     if client is not None:
         try:
-            if proxies:
-                client["proxies"] = proxies
-            else:
-                try:
-                    meta = getattr(client, "postman", None)
-                    if meta is not None and hasattr(meta, "meta_data"):
-                        meta.meta_data.pop("proxies", None)
-                except Exception:
-                    pass
+            postman = getattr(client, "postman", None)
+            if postman is not None and hasattr(postman, "meta_data"):
+                _apply_network_meta(postman.meta_data, use_proxy=use_proxy, target_domains=target_domains)
+            elif use_proxy and _proxy_url:
+                client["proxies"] = {"http": _proxy_url, "https": _proxy_url}
         except Exception:
             pass
+
+
+def _close_client_session(client):
+    """Explicitly close underlying curl_cffi/HTTP session and wipe cookies."""
+    if client is None:
+        return
+    try:
+        postman = getattr(client, "postman", None)
+        if postman is not None:
+            meta = getattr(postman, "meta_data", None)
+            if isinstance(meta, dict):
+                meta.pop("cookies", None)
+            sess = getattr(postman, "session", None)
+            if sess is not None and hasattr(sess, "close"):
+                sess.close()
+    except Exception:
+        pass
 
 
 def _call_api(api_func, *args, **kwargs):
@@ -192,17 +334,14 @@ def _apply_best_domain(option=None, client=None):
 
 
 def _get_cover_url(album_id) -> str:
-    """Construct the cover image URL for an album.
-
-    Uses ``JmcomicText.get_album_cover_url`` which builds a CDN URL in the
-    format ``https://{domain}/media/albums/{id}_3x4.jpg``.
-    """
+    """Construct the cover image URL for an album (rewritten to preferred Image CDN if set)."""
     try:
         try:
             from jmcomic import JmcomicText
         except ImportError:
             from jmcomic.jm_toolkit import JmcomicText
-        return JmcomicText.get_album_cover_url(str(album_id), size='_3x4')
+        raw_url = JmcomicText.get_album_cover_url(str(album_id), size='_3x4')
+        return _rewrite_image_url(raw_url)
     except Exception:
         return ""
 
@@ -349,12 +488,15 @@ def restore_session(payload: dict) -> str:
 
 
 def logout(_payload: dict) -> str:
-    """Discard the current client and option, clearing all session state."""
+    """Discard the current client/session and wipe all live cookies and caches."""
     global _jm_option, _jm_client, _username, _user_info
-    _jm_client = None
-    _jm_option = None
-    _username = None
-    _user_info = {}
+    with _state_lock:
+        _close_client_session(_jm_client)
+        _jm_client = None
+        _jm_option = None
+        _username = None
+        _user_info = {}
+        _photo_cache.clear()
     return json.dumps({"ok": True})
 
 
@@ -719,36 +861,36 @@ def get_photo_info(payload: dict) -> str:
             decoded_path = _safe_join(decoded_dir, filename)
             cached = os.path.exists(decoded_path)
 
+            # Expose direct HTTPS image URL so Kotlin can download pages asynchronously
+            # via OkHttp HTTP/2 + DoH + CDN routing without contending on Python's GIL.
+            img_url = ""
+            try:
+                img_detail = photo.create_image_detail(i)
+                raw_img_url = getattr(img_detail, "img_url", "") or getattr(img_detail, "download_url", "") or ""
+                img_url = _rewrite_image_url(str(raw_img_url))
+            except Exception:
+                img_url = ""
+
             images.append({
                 "index": i,
                 "filename": filename,
                 "num": num,
                 "cached": cached,
+                "url": img_url,
             })
 
-        # Download the first raw image to determine the default aspect ratio.
-        # This lets Kotlin reserve the correct height for all placeholders.
+        # Read dimensions instantaneously if page 0 is already cached on disk;
+        # do NOT block get_photo_info with a synchronous Python image download
+        # so the reader opens immediately and Kotlin loads pages asynchronously.
         default_w, default_h = 0, 0
         if images:
-            first = images[0]
-            first_filename = first["filename"]
+            first_filename = images[0]["filename"]
+            first_decoded_path = _safe_join(decoded_dir, first_filename)
             first_raw_path = _safe_join(raw_dir, first_filename)
-
-            if not os.path.exists(first_raw_path):
-                os.makedirs(raw_dir, exist_ok=True)
-                try:
-                    img_detail = photo.create_image_detail(0)
-                    client = _ensure_client()
-                    client.download_by_image_detail(
-                        img_detail,
-                        first_raw_path,
-                        decode_image=False,
-                    )
-                except Exception:
-                    pass
-
-            if os.path.exists(first_raw_path):
-                default_w, default_h = _read_image_size(first_raw_path)
+            probe_path = first_decoded_path if os.path.exists(first_decoded_path) else first_raw_path
+            if os.path.exists(probe_path):
+                w, h = _read_image_size(probe_path)
+                default_w, default_h = w or 0, h or 0
 
         return json.dumps({
             "ok": True,
@@ -1205,7 +1347,7 @@ def download_album_api(payload: dict) -> str:
                     fp = os.path.join(chapter_dir, fn)
                     if not os.path.isfile(fp):
                         continue
-                    if not fn.lower().endswith((".jpg", ".jpeg", ".png", ".webp", ".gif")):
+                    if not fn.lower().endswith((".jpg", ".jpeg", ".png", ".webp", ".gif", ".avif", ".bmp", ".heif", ".heic", ".jxl")):
                         continue
                     num = _calc_scramble_num(photo, dirname, fn) if photo is not None else 0
                     files.append({"filename": fn, "num": num})
@@ -1304,6 +1446,31 @@ def download_chapters_api(payload: dict) -> str:
         option.download.threading.photo = photo_threads
         option.download.image.decode = False
         option.download.cache = True
+        _apply_proxy(option, None)
+        _apply_best_domain(option, None)
+
+        # Honor split routing for chapter image downloads
+        def _create_image_download_client():
+            c = _ensure_client()
+            if _routing_mode in ("split_api_proxy", "split_img_proxy"):
+                try:
+                    dl_opt = jmcomic.JmOption.default()
+                    _apply_best_domain(dl_opt, None)
+                    _apply_network_meta(
+                        dl_opt.client.postman.meta_data,
+                        use_proxy=_should_proxy_images(),
+                        target_domains=[d for d in (_best_domain, _image_cdn) if d],
+                    )
+                    dl_client = dl_opt.new_jm_client()
+                    _apply_best_domain(dl_opt, dl_client)
+                    try:
+                        dl_client["cookies"] = dict(c["cookies"])
+                    except Exception:
+                        pass
+                    return dl_client
+                except Exception:
+                    pass
+            return c
 
         # Pre-fetch selected chapter metadata to compute accurate total image denominator
         selected_photos = []
@@ -1322,7 +1489,7 @@ def download_chapters_api(payload: dict) -> str:
 
         class _SelectedChaptersDownloader(JmDownloader):
             def create_client(self):
-                return _ensure_client()
+                return _create_image_download_client()
 
             def before_photo(self, photo, **kwargs):
                 super().before_photo(photo)
@@ -1376,7 +1543,7 @@ def download_chapters_api(payload: dict) -> str:
                 fp = os.path.join(chapter_dir, fn)
                 if not os.path.isfile(fp):
                     continue
-                if not fn.lower().endswith((".jpg", ".jpeg", ".png", ".webp", ".gif")):
+                if not fn.lower().endswith((".jpg", ".jpeg", ".png", ".webp", ".gif", ".avif", ".bmp", ".heif", ".heic", ".jxl")):
                     continue
                 num = _calc_scramble_num(photo, pid, fn) if photo is not None else 0
                 files.append({"filename": fn, "num": num})
@@ -1415,13 +1582,14 @@ def download_chapters_api(payload: dict) -> str:
 # Domain speed test
 # ---------------------------------------------------------------------------
 
-def _probe_tcp(domain: str, timeout: float):
-    """One TCP-443 connect probe. Returns (ok, latency_ms)."""
+def _probe_tcp(domain: str, timeout: float, target_ip: str = None):
+    """One TCP-443 connect probe (optionally against a DoH-resolved IP). Returns (ok, latency_ms)."""
     import socket
     import time
+    host = target_ip or domain
     start = time.perf_counter()
     try:
-        sock = socket.create_connection((domain, 443), timeout=timeout)
+        sock = socket.create_connection((host, 443), timeout=timeout)
         sock.close()
         return True, (time.perf_counter() - start) * 1000
     except Exception:
@@ -1429,19 +1597,7 @@ def _probe_tcp(domain: str, timeout: float):
 
 
 def test_domains(payload: dict) -> str:
-    """Probe candidate API domains (TCP 443) for latency, pick the best.
-
-    Each domain is probed [probes] times (concurrently across domains); the
-    best domain is chosen by: success first -> lowest average latency.
-    The winner is applied to the current and future jmcomic clients
-    (``option.client.domain`` / ``client.domain_list``), so all
-    subsequent API requests use it.
-
-    Payload keys:
-        domains (list of str, required) -- e.g. ["www.cdnhjk.net", ...]
-        probes  (int, default 3)         -- probes per domain
-        timeout (float, default 3.0)     -- per-probe connect timeout (s)
-    """
+    """Probe candidate domains (TCP 443, DoH-aware) for latency, returning min/avg/max & success rate."""
     raw_domains = payload.get("domains") or []
     if not isinstance(raw_domains, list) or not raw_domains:
         return json.dumps({"ok": False, "error": "domains 不能为空"})
@@ -1453,18 +1609,33 @@ def test_domains(payload: dict) -> str:
         timeout = max(0.5, float(payload.get("timeout", 3.0)))
     except (TypeError, ValueError):
         probes, timeout = 3, 3.0
+    apply_best = bool(payload.get("apply_best", True))
 
     from concurrent.futures import ThreadPoolExecutor
 
     def probe_one(domain):
+        resolved_ip = ""
+        via_doh = False
+        if _doh_enabled:
+            ip = _resolve_via_doh(domain)
+            if ip:
+                resolved_ip = ip
+                via_doh = True
         lats = []
         for _ in range(probes):
-            ok, ms = _probe_tcp(domain, timeout)
+            ok, ms = _probe_tcp(domain, timeout, target_ip=resolved_ip or None)
             if ok:
                 lats.append(ms)
         return {
             "domain": domain,
+            "resolved_ip": resolved_ip,
+            "via_doh": via_doh,
+            "min_ms": round(min(lats), 1) if lats else None,
             "avg_latency_ms": round(sum(lats) / len(lats), 1) if lats else None,
+            "max_ms": round(max(lats), 1) if lats else None,
+            "success_count": len(lats),
+            "total_probes": probes,
+            "http2": _http2_enabled,
             "success": len(lats) > 0,
         }
 
@@ -1477,7 +1648,7 @@ def test_domains(payload: dict) -> str:
     ))
 
     best = results[0] if results and results[0]["success"] else None
-    if best is not None:
+    if apply_best and best is not None:
         global _best_domain
         _best_domain = best["domain"]
         _apply_best_domain(_jm_option, _jm_client)
@@ -1487,6 +1658,83 @@ def test_domains(payload: dict) -> str:
         "best": best,
         "results": results,
         "applied": _best_domain,
+    })
+
+
+def configure_network(payload: dict) -> str:
+    """Apply full network routing configuration (routing_mode, proxy, API/CDN domains, DoH, HTTP/2)."""
+    global _routing_mode, _proxy_url, _best_domain, _image_cdn
+    global _doh_enabled, _doh_url, _http2_enabled, _jm_client, _jm_option
+
+    routing_mode = str(payload.get("routing_mode", _routing_mode) or "auto").strip().lower()
+    if routing_mode not in ("auto", "direct", "proxy_all", "split_api_proxy", "split_img_proxy", "manual"):
+        routing_mode = "auto"
+
+    raw_proxy = str(payload.get("proxy", "") or "").strip()
+    if raw_proxy and not _PROXY_RE.match(raw_proxy):
+        return json.dumps({
+            "ok": False,
+            "error": "代理格式无效，请使用 http://、https:// 或 socks5:// 开头",
+        })
+
+    api_domain = str(payload.get("api_domain", "") or "").strip()
+    if api_domain and not _is_valid_public_domain(api_domain):
+        return json.dumps({"ok": False, "error": "API 域名格式不合法"})
+
+    image_cdn = str(payload.get("image_cdn", "") or "").strip()
+    if image_cdn and not _is_valid_public_domain(image_cdn):
+        return json.dumps({"ok": False, "error": "图片 CDN 域名格式不合法"})
+
+    doh_enabled = bool(payload.get("doh_enabled", _doh_enabled))
+    doh_url = str(payload.get("doh_url", _doh_url) or "").strip()
+    if doh_enabled and not _DOH_URL_RE.match(doh_url):
+        return json.dumps({"ok": False, "error": "DoH 地址必须以 https:// 开头"})
+
+    http2_enabled = bool(payload.get("http2_enabled", _http2_enabled))
+
+    with _state_lock:
+        saved_cookies = None
+        if _jm_client is not None:
+            try:
+                saved_cookies = dict(_jm_client["cookies"])
+            except Exception:
+                saved_cookies = None
+            _close_client_session(_jm_client)
+
+        _routing_mode = routing_mode
+        _proxy_url = raw_proxy or None
+        if api_domain:
+            _best_domain = api_domain
+        elif "api_domain" in payload and not api_domain:
+            _best_domain = None
+        _image_cdn = image_cdn or None
+        _doh_enabled = doh_enabled
+        if doh_url:
+            _doh_url = doh_url
+        _http2_enabled = http2_enabled
+        with _doh_lock:
+            _doh_cache.clear()
+
+        _jm_client = None
+        _jm_option = None
+        if saved_cookies is not None:
+            try:
+                client = _ensure_client()
+                client["cookies"] = saved_cookies
+                if _username:
+                    client._username = _username
+            except Exception:
+                pass
+
+    return json.dumps({
+        "ok": True,
+        "routing_mode": _routing_mode,
+        "proxy": _proxy_url or "",
+        "api_domain": _best_domain or "",
+        "image_cdn": _image_cdn or "",
+        "doh_enabled": _doh_enabled,
+        "doh_url": _doh_url,
+        "http2_enabled": _http2_enabled,
     })
 
 
@@ -1746,6 +1994,7 @@ _OPERATIONS = {
     "test_domains": test_domains,
     "set_domain": set_domain,
     "set_proxy": set_proxy,
+    "configure_network": configure_network,
     "week_must_watch": week_must_watch,
     "random_comics": random_comics,
     "toggle_favorite": toggle_favorite,

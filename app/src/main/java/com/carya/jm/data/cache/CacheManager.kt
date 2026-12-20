@@ -389,7 +389,11 @@ class CacheManager private constructor(private val cacheDir: File) {
 
     private fun imageCacheDirs(): List<File> {
         val parent = cacheDir.parentFile ?: return emptyList()
-        return listOf(File(parent, "photos_raw"), File(parent, "photos_decoded"))
+        return listOf(
+            File(parent, "photos_raw"),
+            File(parent, "photos_decoded"),
+            File(parent, "photos_decoded_crop"),
+        )
     }
 
     /** Compute current disk usage of cached manga page images in bytes. */
@@ -457,6 +461,58 @@ class CacheManager private constructor(private val cacheDir: File) {
         }
         albumsDir.listFiles()?.forEach { it.delete() }
         photosDir.listFiles()?.forEach { it.delete() }
+    }
+
+    // ---- Backup / Restore helpers (history + reading progress) ----
+
+    fun exportReadingProgressJson(): JSONObject {
+        synchronized(progressLock) {
+            if (!progressFile.exists()) return JSONObject()
+            return try {
+                JSONObject(progressFile.readText())
+            } catch (_: Exception) {
+                JSONObject()
+            }
+        }
+    }
+
+    fun importReadingProgressJson(root: JSONObject) {
+        synchronized(progressLock) {
+            val tmp = File(cacheDir, "reading_progress.json.tmp")
+            tmp.writeText(root.toString())
+            if (progressFile.exists()) progressFile.delete()
+            if (!tmp.renameTo(progressFile)) {
+                tmp.copyTo(progressFile, overwrite = true)
+                tmp.delete()
+            }
+            _progressVersion.value += 1
+        }
+    }
+
+    fun exportHistoryJson(): JSONArray {
+        val arr = JSONArray()
+        getHistory().forEach { arr.put(it) }
+        return arr
+    }
+
+    fun importHistoryJson(arr: JSONArray) {
+        val items = (0 until arr.length()).mapNotNull { arr.optJSONObject(it) }
+        val tmp = File(cacheDir, "history.json.tmp")
+        val target = File(cacheDir, "history.json")
+        val outArr = JSONArray()
+        items.take(maxHistorySize).forEach { outArr.put(it) }
+        tmp.writeText(
+            JSONObject().apply {
+                put("items", outArr)
+                put("cached_at", System.currentTimeMillis())
+            }.toString()
+        )
+        if (target.exists()) target.delete()
+        if (!tmp.renameTo(target)) {
+            tmp.copyTo(target, overwrite = true)
+            tmp.delete()
+        }
+        _historyVersion.value += 1
     }
 
     // ---- Helpers ----

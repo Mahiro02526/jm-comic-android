@@ -83,6 +83,7 @@ fun HomeScreen(
     initialSearchMainTag: Int = 0,
     searchHistory: List<String> = emptyList(),
     onClearHistory: () -> Unit = {},
+    onRemoveHistoryItem: (String) -> Unit = {},
     onSearchSubmit: (String) -> Unit = {},
 ) {
     val state by viewModel.state.collectAsState()
@@ -427,6 +428,15 @@ fun HomeScreen(
                                                     text = keyword,
                                                     style = MaterialTheme.typography.bodySmall,
                                                     maxLines = 1,
+                                                )
+                                            },
+                                            trailingIcon = {
+                                                Icon(
+                                                    imageVector = Icons.Default.Close,
+                                                    contentDescription = "删除历史记录",
+                                                    modifier = Modifier
+                                                        .size(16.dp)
+                                                        .clickable { onRemoveHistoryItem(keyword) },
                                                 )
                                             },
                                             colors = FilterChipDefaults.filterChipColors(

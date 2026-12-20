@@ -1,18 +1,21 @@
 package com.carya.jm.ui.settings
 
+import android.os.Build
 import android.widget.Toast
-import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.expandVertically
-import androidx.compose.animation.fadeIn
-import androidx.compose.animation.fadeOut
-import androidx.compose.animation.shrinkVertically
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.biometric.BiometricManager
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -25,9 +28,14 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
+import androidx.compose.material.icons.filled.Backup
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.CleaningServices
+import androidx.compose.material.icons.filled.Dns
+import androidx.compose.material.icons.filled.Memory
 import androidx.compose.material.icons.filled.Public
+import androidx.compose.material.icons.filled.Restore
+import androidx.compose.material.icons.filled.Speed
 import androidx.compose.material.icons.filled.SystemUpdateAlt
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -38,6 +46,7 @@ import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
@@ -58,47 +67,44 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.carya.jm.data.backup.BackupManager
 import com.carya.jm.data.cache.CacheManager
-import com.carya.jm.data.python.PythonService
+import com.carya.jm.data.download.ComicExporter
+import com.carya.jm.data.network.DohTestResult
+import com.carya.jm.data.network.DomainProbeResult
+import com.carya.jm.data.network.NetworkManager
 import com.carya.jm.data.settings.AppSettings
 import com.carya.jm.data.update.UpdateManager
+import com.carya.jm.ui.reader.ImageDescrambler
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import org.json.JSONArray
+import java.text.SimpleDateFormat
+import java.util.Date
 import java.util.Locale
-
-private data class DomainTestResult(
-    val domain: String,
-    val avgLatencyMs: Double?,
-)
-
-private fun parseDomainResults(json: String?): List<DomainTestResult> {
-    if (json.isNullOrBlank()) return emptyList()
-    return try {
-        val arr = JSONArray(json)
-        (0 until arr.length()).mapNotNull { i ->
-            val o = arr.optJSONObject(i) ?: return@mapNotNull null
-            DomainTestResult(
-                domain = o.optString("domain"),
-                avgLatencyMs = if (o.isNull("avg_latency_ms")) null else o.optDouble("avg_latency_ms"),
-            )
-        }
-    } catch (_: Exception) {
-        emptyList()
-    }
-}
 
 private fun formatCacheSize(bytes: Long): String = when {
     bytes >= 1024L * 1024L * 1024L -> String.format(Locale.US, "%.2f GB", bytes / (1024f * 1024f * 1024f))
     bytes >= 1024L * 1024L -> String.format(Locale.US, "%.1f MB", bytes / (1024f * 1024f))
     bytes >= 1024L -> String.format(Locale.US, "%.1f KB", bytes / 1024f)
     else -> "$bytes B"
+}
+
+private fun routingModeDescription(mode: String): String = when (mode) {
+    AppSettings.ROUTING_AUTO -> "自动测速优选最快 API 与图片 CDN，失败时自动故障切换"
+    AppSettings.ROUTING_DIRECT -> "API 与图片全部直连（可叠加 DoH 防 DNS 污染）"
+    AppSettings.ROUTING_PROXY_ALL -> "API 与图片全部通过下方配置的 HTTP/SOCKS5 代理转发"
+    AppSettings.ROUTING_SPLIT_API_PROXY -> "分流：API 元数据走代理，漫画图片直连最快 CDN（省流量更快）"
+    AppSettings.ROUTING_SPLIT_IMG_PROXY -> "分流：API 元数据直连，漫画图片走代理（适合仅图床受限网络）"
+    AppSettings.ROUTING_MANUAL -> "完全使用下方手动指定的 API 域名与图片 CDN"
+    else -> ""
 }
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
@@ -109,87 +115,187 @@ fun SettingsScreen(
     val themeMode by AppSettings.themeModeFlow.collectAsState()
     val gridColumns by AppSettings.gridColumnsFlow.collectAsState()
     val readerMode by AppSettings.readerModeFlow.collectAsState()
+    val incognitoMode by AppSettings.incognitoModeFlow.collectAsState()
+    val secureScreen by AppSettings.secureScreenFlow.collectAsState()
 
+    // Reader toggles
     var keepScreenOn by remember { mutableStateOf(AppSettings.readerKeepScreenOn) }
     var volumeKeyNav by remember { mutableStateOf(AppSettings.readerVolumeKeyNav) }
-    var storeZip by remember { mutableStateOf(AppSettings.storeZipToDownloads) }
-    var cacheLimitMb by remember { mutableIntStateOf(AppSettings.cacheMaxSizeMb) }
-    var cacheSizeBytes by remember { mutableLongStateOf(0L) }
+    var cropMargins by remember { mutableStateOf(AppSettings.readerCropMargins) }
+
+    // Cache states
+    var memCacheEnabled by remember { mutableStateOf(AppSettings.memCacheEnabled) }
+    var memCacheMaxMb by remember { mutableIntStateOf(AppSettings.memCacheMaxMb) }
+    var coverDiskEnabled by remember { mutableStateOf(AppSettings.coverDiskCacheEnabled) }
+    var coverDiskMaxMb by remember { mutableIntStateOf(AppSettings.coverDiskCacheMaxMb) }
+    var readerCacheLimitMb by remember { mutableIntStateOf(AppSettings.cacheMaxSizeMb) }
+    var memCacheUsedBytes by remember { mutableLongStateOf(0L) }
+    var coverDiskUsedBytes by remember { mutableLongStateOf(0L) }
+    var readerDiskUsedBytes by remember { mutableLongStateOf(0L) }
     var clearingCache by remember { mutableStateOf(false) }
 
+    // Network, Routing, HTTP/2 & DoH states
+    var routingMode by remember { mutableStateOf(AppSettings.routingMode) }
+    var http2Enabled by remember { mutableStateOf(AppSettings.http2Enabled) }
+    var dohEnabled by remember { mutableStateOf(AppSettings.dohEnabled) }
+    var dohUrl by remember { mutableStateOf(AppSettings.dohUrl) }
+    var dohTestResult by remember { mutableStateOf<DohTestResult?>(null) }
+    var testingDoh by remember { mutableStateOf(false) }
     var proxyUrl by remember { mutableStateOf(AppSettings.proxyUrl) }
-    var showProxyDialog by remember { mutableStateOf(false) }
+    var customApiDomain by remember { mutableStateOf(AppSettings.customApiDomain) }
+    var customImageCdn by remember { mutableStateOf(AppSettings.customImageCdn) }
 
     var selectedDomain by remember { mutableStateOf(AppSettings.selectedDomain) }
-    var domainManual by remember { mutableStateOf(AppSettings.domainManual) }
-    var domainResults by remember { mutableStateOf(parseDomainResults(AppSettings.domainTestResults)) }
-    var testing by remember { mutableStateOf(false) }
+    var selectedImageCdn by remember { mutableStateOf(AppSettings.selectedImageCdn) }
+    var apiResults by remember { mutableStateOf(DomainProbeResult.parseList(AppSettings.domainTestResults)) }
+    var cdnResults by remember { mutableStateOf(DomainProbeResult.parseList(AppSettings.imageCdnTestResults)) }
+    var latencyTab by remember { mutableIntStateOf(0) } // 0 = API, 1 = Image CDN
+    var testingLatency by remember { mutableStateOf(false) }
+
+    // Download defaults
+    var defaultImgFmt by remember { mutableStateOf(AppSettings.defaultDownloadImageFormat) }
+    var defaultExportFmt by remember { mutableStateOf(AppSettings.defaultDownloadExportFormat) }
+    var exportPerChapter by remember { mutableStateOf(AppSettings.exportPerChapter) }
+    var downloadWifiOnly by remember { mutableStateOf(AppSettings.downloadWifiOnly) }
+
+    // Privacy
+    var appLockEnabled by remember { mutableStateOf(AppSettings.appLockEnabled) }
+
+    // Dialogs
+    var showProxyDialog by remember { mutableStateOf(false) }
+    var showCustomDohDialog by remember { mutableStateOf(false) }
+    var showCustomDomainsDialog by remember { mutableStateOf(false) }
 
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
 
-    LaunchedEffect(Unit) {
-        cacheSizeBytes = withContext(Dispatchers.IO) {
-            CacheManager.get().getReadingCacheSizeBytes()
-        }
-    }
-
-    fun runSpeedTest(applyBest: Boolean) {
-        if (testing) return
-        testing = true
+    fun refreshCacheStats() {
         scope.launch {
-            try {
-                val result = withContext(Dispatchers.IO) {
-                    PythonService().testDomains(PythonService.DOMAIN_CANDIDATES)
-                }
-                if (result.optBoolean("ok", false)) {
-                    val resultsJson = result.optJSONArray("results")?.toString()
-                    AppSettings.domainTestResults = resultsJson
-                    domainResults = parseDomainResults(resultsJson)
-                    if (applyBest) {
-                        val best = result.optJSONObject("best")
-                        if (best != null) {
-                            AppSettings.selectedDomain = best.optString("domain")
-                            selectedDomain = best.optString("domain")
-                            domainManual = false
-                            AppSettings.domainManual = false
-                        }
-                    } else {
-                        selectedDomain = AppSettings.selectedDomain
-                        domainManual = AppSettings.domainManual
-                    }
-                }
-            } catch (_: Exception) {
-            } finally {
-                testing = false
+            val (mem, cover, reader) = withContext(Dispatchers.IO) {
+                Triple(
+                    NetworkManager.getMemoryCacheBytes(),
+                    NetworkManager.getCoverDiskCacheBytes(context),
+                    CacheManager.get().getReadingCacheSizeBytes(),
+                )
             }
+            memCacheUsedBytes = mem
+            coverDiskUsedBytes = cover
+            readerDiskUsedBytes = reader
         }
     }
 
-    fun selectDomain(domain: String) {
-        AppSettings.selectedDomain = domain
-        AppSettings.domainManual = true
-        selectedDomain = domain
-        domainManual = true
+    fun applyNetworkSettingsAsync(toastMsg: String? = null) {
         scope.launch {
             withContext(Dispatchers.IO) {
-                try {
-                    PythonService().setDomain(domain)
-                } catch (_: Exception) {
-                }
+                NetworkManager.rebuild()
+                NetworkManager.syncToPython()
+            }
+            if (!toastMsg.isNullOrBlank()) {
+                Toast.makeText(context, toastMsg, Toast.LENGTH_SHORT).show()
             }
         }
     }
 
-    fun selectAuto() {
-        AppSettings.domainManual = false
-        runSpeedTest(applyBest = true)
+    fun runLatencyProbe(autoPickBest: Boolean) {
+        if (testingLatency) return
+        testingLatency = true
+        scope.launch {
+            try {
+                val apiHosts = buildList {
+                    addAll(NetworkManager.API_DOMAIN_CANDIDATES)
+                    if (customApiDomain.isNotBlank()) add(customApiDomain)
+                }
+                val cdnHosts = buildList {
+                    addAll(NetworkManager.IMAGE_CDN_CANDIDATES)
+                    if (customImageCdn.isNotBlank()) add(customImageCdn)
+                }
+
+                val newApi = NetworkManager.probeHosts(apiHosts, probesPerHost = 3, isImageCdn = false)
+                val newCdn = NetworkManager.probeHosts(cdnHosts, probesPerHost = 3, isImageCdn = true)
+
+                AppSettings.domainTestResults = DomainProbeResult.toJsonString(newApi)
+                AppSettings.imageCdnTestResults = DomainProbeResult.toJsonString(newCdn)
+                apiResults = newApi
+                cdnResults = newCdn
+
+                if (autoPickBest) {
+                    newApi.firstOrNull { it.success }?.let { best ->
+                        AppSettings.selectedDomain = best.domain
+                        selectedDomain = best.domain
+                    }
+                    newCdn.firstOrNull { it.success }?.let { best ->
+                        AppSettings.selectedImageCdn = best.domain
+                        selectedImageCdn = best.domain
+                    }
+                    AppSettings.domainManual = false
+                    withContext(Dispatchers.IO) {
+                        NetworkManager.rebuild()
+                        NetworkManager.syncToPython()
+                    }
+                    Toast.makeText(context, "测速完成，已自动优选最快线路", Toast.LENGTH_SHORT).show()
+                } else {
+                    Toast.makeText(context, "线路延迟测速完成", Toast.LENGTH_SHORT).show()
+                }
+            } catch (e: Exception) {
+                Toast.makeText(context, "测速失败：${e.message ?: "网络异常"}", Toast.LENGTH_SHORT).show()
+            } finally {
+                testingLatency = false
+            }
+        }
     }
 
-    fun selectManual() {
-        domainManual = true
-        AppSettings.domainManual = true
+    // SAF launchers for Backup & Restore
+    val exportBackupLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("application/json"),
+    ) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        scope.launch {
+            val res = withContext(Dispatchers.IO) { BackupManager.exportToUri(context, uri) }
+            Toast.makeText(context, res.message, Toast.LENGTH_LONG).show()
+        }
     }
+
+    val importBackupLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument(),
+    ) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        scope.launch {
+            val res = withContext(Dispatchers.IO) { BackupManager.importFromUri(context, uri) }
+            if (res.ok) {
+                // Reload local UI state from restored settings
+                keepScreenOn = AppSettings.readerKeepScreenOn
+                volumeKeyNav = AppSettings.readerVolumeKeyNav
+                cropMargins = AppSettings.readerCropMargins
+                memCacheEnabled = AppSettings.memCacheEnabled
+                memCacheMaxMb = AppSettings.memCacheMaxMb
+                coverDiskEnabled = AppSettings.coverDiskCacheEnabled
+                coverDiskMaxMb = AppSettings.coverDiskCacheMaxMb
+                readerCacheLimitMb = AppSettings.cacheMaxSizeMb
+                routingMode = AppSettings.routingMode
+                http2Enabled = AppSettings.http2Enabled
+                dohEnabled = AppSettings.dohEnabled
+                dohUrl = AppSettings.dohUrl
+                proxyUrl = AppSettings.proxyUrl
+                customApiDomain = AppSettings.customApiDomain
+                customImageCdn = AppSettings.customImageCdn
+                selectedDomain = AppSettings.selectedDomain
+                selectedImageCdn = AppSettings.selectedImageCdn
+                defaultImgFmt = AppSettings.defaultDownloadImageFormat
+                defaultExportFmt = AppSettings.defaultDownloadExportFormat
+                exportPerChapter = AppSettings.exportPerChapter
+                downloadWifiOnly = AppSettings.downloadWifiOnly
+                appLockEnabled = AppSettings.appLockEnabled
+                refreshCacheStats()
+            }
+            Toast.makeText(context, res.message, Toast.LENGTH_LONG).show()
+        }
+    }
+
+    LaunchedEffect(Unit) {
+        refreshCacheStats()
+    }
+
+    // ---- Dialogs -----------------------------------------------------------
 
     if (showProxyDialog) {
         var inputText by remember(proxyUrl) { mutableStateOf(proxyUrl) }
@@ -213,17 +319,13 @@ fun SettingsScreen(
                             errorText = null
                         },
                         singleLine = true,
-                        placeholder = { Text("http://127.0.0.1:7890") },
+                        placeholder = { Text("socks5://127.0.0.1:1080") },
                         isError = errorText != null,
                         modifier = Modifier.fillMaxWidth(),
                     )
                     if (errorText != null) {
                         Spacer(modifier = Modifier.height(6.dp))
-                        Text(
-                            text = errorText!!,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.error,
-                        )
+                        Text(errorText!!, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
                     }
                 }
             },
@@ -233,31 +335,149 @@ fun SettingsScreen(
             confirmButton = {
                 TextButton(onClick = {
                     val trimmed = inputText.trim()
-                    scope.launch {
-                        val res = withContext(Dispatchers.IO) {
-                            try {
-                                PythonService().setProxy(trimmed)
-                            } catch (e: Exception) {
-                                org.json.JSONObject().put("ok", false).put("error", e.message ?: "设置失败")
-                            }
-                        }
-                        if (res.optBoolean("ok", false)) {
-                            AppSettings.proxyUrl = trimmed
-                            proxyUrl = trimmed
-                            showProxyDialog = false
-                            Toast.makeText(
-                                context,
-                                if (trimmed.isEmpty()) "已关闭代理（直连模式）" else "代理已生效",
-                                Toast.LENGTH_SHORT,
-                            ).show()
-                        } else {
-                            errorText = res.optString("error", "代理格式无效")
-                        }
+                    if (trimmed.isNotEmpty() && !Regex("""^(https?|socks5h?)://\S+$""", RegexOption.IGNORE_CASE).matches(trimmed)) {
+                        errorText = "代理格式无效，请以 http://、https:// 或 socks5:// 开头"
+                        return@TextButton
                     }
+                    AppSettings.proxyUrl = trimmed
+                    proxyUrl = trimmed
+                    // If user configured a proxy while in auto/direct mode, automatically switch to proxy_all unless already in a split mode
+                    if (trimmed.isNotEmpty() && routingMode in listOf(AppSettings.ROUTING_AUTO, AppSettings.ROUTING_DIRECT)) {
+                        AppSettings.routingMode = AppSettings.ROUTING_PROXY_ALL
+                        routingMode = AppSettings.ROUTING_PROXY_ALL
+                    }
+                    showProxyDialog = false
+                    applyNetworkSettingsAsync(if (trimmed.isEmpty()) "已清除代理" else "代理配置已保存并生效")
                 }) { Text("保存") }
             },
         )
     }
+
+    if (showCustomDohDialog) {
+        var inputText by remember(dohUrl) { mutableStateOf(dohUrl) }
+        var errorText by remember { mutableStateOf<String?>(null) }
+        AlertDialog(
+            onDismissRequest = { showCustomDohDialog = false },
+            title = { Text("自定义 DoH 服务器") },
+            text = {
+                Column {
+                    Text(
+                        text = "请输入支持 RFC 8484 或 DNS-JSON 的 HTTPS DoH 地址：",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Spacer(modifier = Modifier.height(10.dp))
+                    OutlinedTextField(
+                        value = inputText,
+                        onValueChange = {
+                            inputText = it
+                            errorText = null
+                        },
+                        singleLine = true,
+                        placeholder = { Text("https://cloudflare-dns.com/dns-query") },
+                        isError = errorText != null,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    if (errorText != null) {
+                        Spacer(modifier = Modifier.height(6.dp))
+                        Text(errorText!!, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
+                    }
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showCustomDohDialog = false }) { Text("取消") }
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    val trimmed = inputText.trim()
+                    if (!trimmed.startsWith("https://")) {
+                        errorText = "DoH 地址必须使用 https:// 协议"
+                        return@TextButton
+                    }
+                    AppSettings.dohUrl = trimmed
+                    dohUrl = trimmed
+                    dohTestResult = null
+                    showCustomDohDialog = false
+                    applyNetworkSettingsAsync("DoH 地址已更新")
+                }) { Text("保存") }
+            },
+        )
+    }
+
+    if (showCustomDomainsDialog) {
+        var apiInput by remember(customApiDomain) { mutableStateOf(customApiDomain) }
+        var cdnInput by remember(customImageCdn) { mutableStateOf(customImageCdn) }
+        var errorText by remember { mutableStateOf<String?>(null) }
+
+        AlertDialog(
+            onDismissRequest = { showCustomDomainsDialog = false },
+            title = { Text("自定义 API / 图片 CDN 域名") },
+            text = {
+                Column {
+                    Text(
+                        text = "留空则仅使用内置候选线路；填写后将自动加入测速列表。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Spacer(modifier = Modifier.height(10.dp))
+                    OutlinedTextField(
+                        value = apiInput,
+                        onValueChange = { apiInput = it; errorText = null },
+                        label = { Text("自定义 API 域名") },
+                        placeholder = { Text("www.cdngwc.net") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    Spacer(modifier = Modifier.height(10.dp))
+                    OutlinedTextField(
+                        value = cdnInput,
+                        onValueChange = { cdnInput = it; errorText = null },
+                        label = { Text("自定义图片 CDN 域名") },
+                        placeholder = { Text("cdn-msp.jmapiproxy3.cc") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    if (errorText != null) {
+                        Spacer(modifier = Modifier.height(6.dp))
+                        Text(errorText!!, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
+                    }
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showCustomDomainsDialog = false }) { Text("取消") }
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    val cleanApi = apiInput.trim().removePrefix("https://").removePrefix("http://").substringBefore("/")
+                    val cleanCdn = cdnInput.trim().removePrefix("https://").removePrefix("http://").substringBefore("/")
+                    if (cleanApi.isNotEmpty() && !NetworkManager.isValidPublicDomain(cleanApi)) {
+                        errorText = "API 域名格式不合法"
+                        return@TextButton
+                    }
+                    if (cleanCdn.isNotEmpty() && !NetworkManager.isValidPublicDomain(cleanCdn)) {
+                        errorText = "图片 CDN 域名格式不合法"
+                        return@TextButton
+                    }
+                    AppSettings.customApiDomain = cleanApi
+                    AppSettings.customImageCdn = cleanCdn
+                    customApiDomain = cleanApi
+                    customImageCdn = cleanCdn
+                    if (cleanApi.isNotEmpty()) {
+                        AppSettings.selectedDomain = cleanApi
+                        selectedDomain = cleanApi
+                    }
+                    if (cleanCdn.isNotEmpty()) {
+                        AppSettings.selectedImageCdn = cleanCdn
+                        selectedImageCdn = cleanCdn
+                    }
+                    showCustomDomainsDialog = false
+                    applyNetworkSettingsAsync("自定义域名已保存")
+                }) { Text("保存") }
+            },
+        )
+    }
+
+    // ---- Main Settings List ------------------------------------------------
 
     Scaffold(
         topBar = {
@@ -339,101 +559,283 @@ fun SettingsScreen(
                     },
                 )
             }
+            item {
+                SwitchSettingItem(
+                    title = "自动裁切漫画页面白边",
+                    subtitle = "智能裁切左右纯白边距，画面更大更清晰",
+                    checked = cropMargins,
+                    onCheckedChange = {
+                        cropMargins = it
+                        AppSettings.readerCropMargins = it
+                    },
+                )
+            }
 
-            // ---- 网络与代理 ----
-            item { SectionHeader("网络与代理") }
+            // ---- 网络优化、分流与 DoH ----
+            item { SectionHeader("网络优化、分流与 DoH") }
+            item {
+                ChipGroupSettingItem(
+                    title = "流量分流方式",
+                    subtitle = routingModeDescription(routingMode),
+                    options = listOf(
+                        AppSettings.ROUTING_AUTO to "智能自动",
+                        AppSettings.ROUTING_DIRECT to "纯直连",
+                        AppSettings.ROUTING_PROXY_ALL to "全局代理",
+                        AppSettings.ROUTING_SPLIT_API_PROXY to "API代理 / 图直连",
+                        AppSettings.ROUTING_SPLIT_IMG_PROXY to "API直连 / 图代理",
+                        AppSettings.ROUTING_MANUAL to "手动指定",
+                    ),
+                    selectedKey = routingMode,
+                    onSelect = { mode ->
+                        routingMode = mode
+                        AppSettings.routingMode = mode
+                        AppSettings.domainManual = (mode == AppSettings.ROUTING_MANUAL)
+                        applyNetworkSettingsAsync("已切换分流策略")
+                    },
+                )
+            }
+            item {
+                SwitchSettingItem(
+                    title = "HTTP/2 多路连接复用",
+                    subtitle = "共享长连接池，显著降低封面与漫画分页加载握手延迟",
+                    checked = http2Enabled,
+                    onCheckedChange = { enabled ->
+                        http2Enabled = enabled
+                        AppSettings.http2Enabled = enabled
+                        applyNetworkSettingsAsync(if (enabled) "已开启 HTTP/2 连接复用" else "已回退 HTTP/1.1")
+                    },
+                )
+            }
             item {
                 ActionSettingItem(
                     icon = Icons.Filled.Public,
                     title = "自定义代理 (HTTP / SOCKS5)",
-                    subtitle = if (proxyUrl.isBlank()) "当前直连（点击配置本地或远程代理）" else "当前代理：$proxyUrl",
+                    subtitle = if (proxyUrl.isBlank()) "未配置代理（点击设置）" else "当前代理：$proxyUrl",
                     onClick = { showProxyDialog = true },
                 )
             }
             item {
-                Text(
-                    text = "当前 API 域名：${selectedDomain ?: "未选择（jmcomic 默认域名）"}",
-                    style = MaterialTheme.typography.bodyMedium,
-                    fontWeight = FontWeight.Medium,
-                    color = MaterialTheme.colorScheme.primary,
-                    modifier = Modifier.padding(horizontal = 20.dp, vertical = 6.dp),
+                SwitchSettingItem(
+                    title = "启用 DNS-over-HTTPS (DoH)",
+                    subtitle = "分流与测速通过加密 HTTPS 查询 DNS，绕过本地 DNS 污染与劫持",
+                    checked = dohEnabled,
+                    onCheckedChange = { enabled ->
+                        dohEnabled = enabled
+                        AppSettings.dohEnabled = enabled
+                        dohTestResult = null
+                        applyNetworkSettingsAsync(if (enabled) "已开启 DoH 解析" else "已关闭 DoH（使用系统 DNS）")
+                    },
                 )
             }
-            item {
-                DomainToggleRow(
-                    title = "自动选择（推荐）",
-                    subtitle = "启动时自动测速并选择延迟最低的域名",
-                    selected = !domainManual,
-                    onClick = { selectAuto() },
-                )
-            }
-            item {
-                DomainToggleRow(
-                    title = "手动选择",
-                    subtitle = if (domainManual) "点击下方域名进行选择" else "展开域名列表手动指定",
-                    selected = domainManual,
-                    onClick = { selectManual() },
-                )
-            }
-            if (domainManual) {
+            if (dohEnabled) {
                 item {
-                    AnimatedVisibility(
-                        visible = domainManual,
-                        enter = expandVertically() + fadeIn(),
-                        exit = shrinkVertically() + fadeOut(),
+                    Surface(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp, vertical = 2.dp),
+                        shape = RoundedCornerShape(10.dp),
+                        color = MaterialTheme.colorScheme.surface,
                     ) {
-                        Column {
-                            if (domainResults.isEmpty()) {
-                                Text(
-                                    text = "暂无测速数据，点击「重新测速」获取各域名延迟",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    modifier = Modifier.padding(horizontal = 20.dp, vertical = 8.dp),
-                                )
-                            } else {
-                                domainResults.forEach { r ->
-                                    DomainRow(
-                                        title = r.domain,
-                                        latencyText = r.avgLatencyMs?.let { "${it.toInt()} ms" },
-                                        selected = selectedDomain == r.domain,
-                                        onClick = { selectDomain(r.domain) },
+                        Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp)) {
+                            Text(
+                                text = "DoH 解析节点",
+                                style = MaterialTheme.typography.bodyLarge,
+                                color = MaterialTheme.colorScheme.onSurface,
+                            )
+                            Spacer(modifier = Modifier.height(6.dp))
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalArrangement = Arrangement.spacedBy(4.dp),
+                            ) {
+                                NetworkManager.DOH_PRESETS.forEach { preset ->
+                                    FilterChip(
+                                        selected = dohUrl == preset.url,
+                                        onClick = {
+                                            dohUrl = preset.url
+                                            AppSettings.dohUrl = preset.url
+                                            dohTestResult = null
+                                            applyNetworkSettingsAsync("已切换 DoH：${preset.label}")
+                                        },
+                                        label = { Text(preset.label) },
+                                        shape = RoundedCornerShape(16.dp),
+                                        colors = FilterChipDefaults.filterChipColors(
+                                            selectedContainerColor = MaterialTheme.colorScheme.primary,
+                                            selectedLabelColor = MaterialTheme.colorScheme.onPrimary,
+                                        ),
                                     )
                                 }
+                                val isCustom = NetworkManager.DOH_PRESETS.none { it.url == dohUrl }
+                                FilterChip(
+                                    selected = isCustom,
+                                    onClick = { showCustomDohDialog = true },
+                                    label = { Text(if (isCustom) "自定义 (已填)" else "自定义…") },
+                                    shape = RoundedCornerShape(16.dp),
+                                    colors = FilterChipDefaults.filterChipColors(
+                                        selectedContainerColor = MaterialTheme.colorScheme.primary,
+                                        selectedLabelColor = MaterialTheme.colorScheme.onPrimary,
+                                    ),
+                                )
                             }
-
+                            Spacer(modifier = Modifier.height(6.dp))
+                            Text(
+                                text = dohUrl,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            Spacer(modifier = Modifier.height(8.dp))
                             Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(horizontal = 16.dp, vertical = 4.dp),
                                 verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
                             ) {
-                                Button(
-                                    onClick = { runSpeedTest(applyBest = false) },
-                                    enabled = !testing,
+                                OutlinedButton(
+                                    onClick = {
+                                        if (testingDoh) return@OutlinedButton
+                                        testingDoh = true
+                                        scope.launch {
+                                            dohTestResult = NetworkManager.testDohEndpoint(dohUrl)
+                                            testingDoh = false
+                                        }
+                                    },
+                                    enabled = !testingDoh,
                                 ) {
-                                    if (testing) {
-                                        CircularProgressIndicator(
-                                            modifier = Modifier.size(16.dp),
-                                            strokeWidth = 2.dp,
-                                            color = MaterialTheme.colorScheme.onPrimary,
-                                        )
-                                        Spacer(modifier = Modifier.width(8.dp))
-                                        Text("测速中…")
+                                    if (testingDoh) {
+                                        CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 2.dp)
+                                        Spacer(modifier = Modifier.width(6.dp))
+                                        Text("测试中…")
                                     } else {
-                                        Text("重新测速")
+                                        Text("测试 DoH 连接")
                                     }
+                                }
+                                dohTestResult?.let { res ->
+                                    Text(
+                                        text = if (res.ok) "可用 · ${res.latencyMs} ms (${res.resolvedIp})" else res.error,
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = if (res.ok) Color(0xFF2E7D32) else MaterialTheme.colorScheme.error,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
                                 }
                             }
                         }
                     }
                 }
             }
+            item {
+                ActionSettingItem(
+                    icon = Icons.Filled.Dns,
+                    title = "自定义 API / 图片 CDN 域名",
+                    subtitle = buildString {
+                        append("API: ${customApiDomain.ifBlank { "内置" }}")
+                        append(" · CDN: ${customImageCdn.ifBlank { "内置" }}")
+                    },
+                    onClick = { showCustomDomainsDialog = true },
+                )
+            }
 
-            // ---- 缓存与下载 ----
-            item { SectionHeader("缓存与下载") }
+            // ---- 延迟可视化统计面板 ----
+            item {
+                VisualLatencyPanel(
+                    selectedTab = latencyTab,
+                    onSelectTab = { latencyTab = it },
+                    apiResults = apiResults,
+                    cdnResults = cdnResults,
+                    selectedApi = selectedDomain,
+                    selectedCdn = selectedImageCdn,
+                    dohEnabled = dohEnabled,
+                    http2Enabled = http2Enabled,
+                    testing = testingLatency,
+                    onSelectApi = { domain ->
+                        selectedDomain = domain
+                        AppSettings.selectedDomain = domain
+                        AppSettings.domainManual = true
+                        applyNetworkSettingsAsync("已切换 API 线路：$domain")
+                    },
+                    onSelectCdn = { cdn ->
+                        selectedImageCdn = cdn
+                        AppSettings.selectedImageCdn = cdn
+                        AppSettings.domainManual = true
+                        applyNetworkSettingsAsync("已切换图片 CDN：$cdn")
+                    },
+                    onRunTestAndAutoPick = { runLatencyProbe(autoPickBest = true) },
+                    onRunTestOnly = { runLatencyProbe(autoPickBest = false) },
+                )
+            }
+
+            // ---- 内存与磁盘缓存 ----
+            item { SectionHeader("内存与磁盘缓存") }
+            item {
+                SwitchSettingItem(
+                    title = "启用图片内存缓存 (RAM)",
+                    subtitle = "当前已用 ${formatCacheSize(memCacheUsedBytes)}，加速封面与翻页流畅度",
+                    checked = memCacheEnabled,
+                    onCheckedChange = { enabled ->
+                        memCacheEnabled = enabled
+                        AppSettings.memCacheEnabled = enabled
+                        NetworkManager.rebuild()
+                        refreshCacheStats()
+                    },
+                )
+            }
+            if (memCacheEnabled) {
+                item {
+                    ChipGroupSettingItem(
+                        title = "内存缓存上限（自动按设备可用内存安全截断）",
+                        options = listOf(
+                            "64" to "64 MB",
+                            "128" to "128 MB",
+                            "256" to "256 MB",
+                            "512" to "512 MB",
+                        ),
+                        selectedKey = memCacheMaxMb.toString(),
+                        onSelect = {
+                            val v = it.toIntOrNull() ?: 128
+                            memCacheMaxMb = v
+                            AppSettings.memCacheMaxMb = v
+                            NetworkManager.rebuild()
+                            refreshCacheStats()
+                        },
+                    )
+                }
+            }
+            item {
+                SwitchSettingItem(
+                    title = "启用封面磁盘缓存",
+                    subtitle = "当前已用 ${formatCacheSize(coverDiskUsedBytes)}，离线秒开列表封面",
+                    checked = coverDiskEnabled,
+                    onCheckedChange = { enabled ->
+                        coverDiskEnabled = enabled
+                        AppSettings.coverDiskCacheEnabled = enabled
+                        NetworkManager.rebuild()
+                        refreshCacheStats()
+                    },
+                )
+            }
+            if (coverDiskEnabled) {
+                item {
+                    ChipGroupSettingItem(
+                        title = "封面磁盘缓存上限",
+                        options = listOf(
+                            "100" to "100 MB",
+                            "250" to "250 MB",
+                            "500" to "500 MB",
+                            "1024" to "1 GB",
+                        ),
+                        selectedKey = coverDiskMaxMb.toString(),
+                        onSelect = {
+                            val v = it.toIntOrNull() ?: 250
+                            coverDiskMaxMb = v
+                            AppSettings.coverDiskCacheMaxMb = v
+                            NetworkManager.rebuild()
+                            refreshCacheStats()
+                        },
+                    )
+                }
+            }
             item {
                 ChipGroupSettingItem(
-                    title = "图片缓存上限（LRU 智能保留最近阅读）",
+                    title = "阅读页 LRU 磁盘缓存上限（已用 ${formatCacheSize(readerDiskUsedBytes)}）",
                     options = listOf(
                         "100" to "100 MB",
                         "300" to "300 MB",
@@ -441,43 +843,174 @@ fun SettingsScreen(
                         "1000" to "1 GB",
                         "0" to "每次启动清空",
                     ),
-                    selectedKey = cacheLimitMb.toString(),
+                    selectedKey = readerCacheLimitMb.toString(),
                     onSelect = {
                         val v = it.toIntOrNull() ?: 300
-                        cacheLimitMb = v
+                        readerCacheLimitMb = v
                         AppSettings.cacheMaxSizeMb = v
                     },
                 )
             }
             item {
                 ActionSettingItem(
+                    icon = Icons.Filled.Memory,
+                    title = "仅清理内存缓存",
+                    subtitle = "立即释放已占用的 ${formatCacheSize(memCacheUsedBytes)} 图片内存",
+                    onClick = {
+                        NetworkManager.clearMemoryCache()
+                        refreshCacheStats()
+                        Toast.makeText(context, "已清理图片内存缓存", Toast.LENGTH_SHORT).show()
+                    },
+                )
+            }
+            item {
+                ActionSettingItem(
                     icon = Icons.Filled.CleaningServices,
-                    title = "清理图片缓存",
-                    subtitle = if (clearingCache) "正在清理…" else "当前阅读缓存占用：${formatCacheSize(cacheSizeBytes)}",
+                    title = "一键清理全部缓存",
+                    subtitle = if (clearingCache) "正在清理…" else {
+                        "共占用 ${formatCacheSize(memCacheUsedBytes + coverDiskUsedBytes + readerDiskUsedBytes)}（内存 + 封面 + 阅读页）"
+                    },
                     onClick = {
                         if (clearingCache) return@ActionSettingItem
                         clearingCache = true
                         scope.launch {
                             withContext(Dispatchers.IO) {
+                                NetworkManager.clearMemoryCache()
+                                NetworkManager.clearCoverDiskCache(context)
                                 CacheManager.get().clearReadingCache()
                             }
-                            cacheSizeBytes = withContext(Dispatchers.IO) {
-                                CacheManager.get().getReadingCacheSizeBytes()
-                            }
+                            refreshCacheStats()
                             clearingCache = false
-                            Toast.makeText(context, "图片缓存已清理", Toast.LENGTH_SHORT).show()
+                            Toast.makeText(context, "全部缓存已清理", Toast.LENGTH_SHORT).show()
                         }
+                    },
+                )
+            }
+
+            // ---- 下载与导出默认偏好 ----
+            item { SectionHeader("下载与格式转换默认配置") }
+            item {
+                ChipGroupSettingItem(
+                    title = "默认图片转换格式（下载界面也可随时调整）",
+                    options = listOf(
+                        ImageDescrambler.TARGET_ORIGINAL to "保持原格式",
+                        ImageDescrambler.TARGET_WEBP to "WebP",
+                        ImageDescrambler.TARGET_JPG to "JPG",
+                        ImageDescrambler.TARGET_PNG to "PNG",
+                    ),
+                    selectedKey = defaultImgFmt,
+                    onSelect = {
+                        defaultImgFmt = it
+                        AppSettings.defaultDownloadImageFormat = it
+                    },
+                )
+            }
+            item {
+                ChipGroupSettingItem(
+                    title = "默认导出文件格式（保存副本至 Downloads/JM）",
+                    options = listOf(
+                        ComicExporter.EXPORT_NONE to "仅应用内离线",
+                        ComicExporter.EXPORT_CBZ to "CBZ",
+                        ComicExporter.EXPORT_ZIP to "ZIP",
+                        ComicExporter.EXPORT_PDF to "PDF",
+                        ComicExporter.EXPORT_EPUB to "EPUB",
+                    ),
+                    selectedKey = defaultExportFmt,
+                    onSelect = {
+                        defaultExportFmt = it
+                        AppSettings.defaultDownloadExportFormat = it
+                        AppSettings.storeZipToDownloads = (it == ComicExporter.EXPORT_ZIP)
                     },
                 )
             }
             item {
                 SwitchSettingItem(
-                    title = "在下载目录保存副本",
-                    subtitle = "下载完成后，在设备默认下载目录（Downloads/JM）额外保存一份 zip 文件。\n关闭时仅保存在应用内部，供离线阅读使用。",
-                    checked = storeZip,
-                    onCheckedChange = { checked ->
-                        storeZip = checked
-                        AppSettings.storeZipToDownloads = checked
+                    title = "按章节分别导出独立文件",
+                    subtitle = "关闭时整本合并为一个 CBZ / ZIP / PDF / EPUB",
+                    checked = exportPerChapter,
+                    onCheckedChange = {
+                        exportPerChapter = it
+                        AppSettings.exportPerChapter = it
+                    },
+                )
+            }
+            item {
+                SwitchSettingItem(
+                    title = "仅在 Wi-Fi 下允许后台下载",
+                    subtitle = "防止移动网络下消耗过多流量",
+                    checked = downloadWifiOnly,
+                    onCheckedChange = {
+                        downloadWifiOnly = it
+                        AppSettings.downloadWifiOnly = it
+                    },
+                )
+            }
+
+            // ---- 隐私与安全 ----
+            item { SectionHeader("隐私与安全") }
+            item {
+                SwitchSettingItem(
+                    title = "无痕阅读模式",
+                    subtitle = "开启后阅读不记录观看历史与阅读页码进度",
+                    checked = incognitoMode,
+                    onCheckedChange = { AppSettings.incognitoMode = it },
+                )
+            }
+            item {
+                SwitchSettingItem(
+                    title = "屏幕隐私保护 (FLAG_SECURE)",
+                    subtitle = "在多任务切换器隐藏应用画面并禁止系统截屏",
+                    checked = secureScreen,
+                    onCheckedChange = { AppSettings.secureScreen = it },
+                )
+            }
+            item {
+                SwitchSettingItem(
+                    title = "生物识别 / 锁屏密码应用锁",
+                    subtitle = "启动应用时验证指纹、面容或设备锁屏密码",
+                    checked = appLockEnabled,
+                    onCheckedChange = { target ->
+                        if (target) {
+                            val authenticators = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                                BiometricManager.Authenticators.BIOMETRIC_STRONG or
+                                    BiometricManager.Authenticators.BIOMETRIC_WEAK or
+                                    BiometricManager.Authenticators.DEVICE_CREDENTIAL
+                            } else {
+                                BiometricManager.Authenticators.BIOMETRIC_WEAK or
+                                    BiometricManager.Authenticators.DEVICE_CREDENTIAL
+                            }
+                            val canAuth = BiometricManager.from(context).canAuthenticate(authenticators)
+                            if (canAuth != BiometricManager.BIOMETRIC_SUCCESS) {
+                                Toast.makeText(context, "请先在系统设置中开启指纹或锁屏密码", Toast.LENGTH_LONG).show()
+                                return@SwitchSettingItem
+                            }
+                        }
+                        appLockEnabled = target
+                        AppSettings.appLockEnabled = target
+                    },
+                )
+            }
+
+            // ---- 本地备份与恢复 ----
+            item { SectionHeader("本地备份与恢复") }
+            item {
+                ActionSettingItem(
+                    icon = Icons.Filled.Backup,
+                    title = "导出本地备份 (JSON)",
+                    subtitle = "备份应用设置、观看历史、阅读进度与搜索历史（不含账号 Cookie）",
+                    onClick = {
+                        val stamp = SimpleDateFormat("yyyyMMdd_HHmm", Locale.US).format(Date())
+                        exportBackupLauncher.launch("yomii_backup_$stamp.json")
+                    },
+                )
+            }
+            item {
+                ActionSettingItem(
+                    icon = Icons.Filled.Restore,
+                    title = "从本地备份恢复 (JSON)",
+                    subtitle = "原子校验并还原之前导出的备份文件",
+                    onClick = {
+                        importBackupLauncher.launch(arrayOf("application/json", "text/plain", "application/octet-stream"))
                     },
                 )
             }
@@ -488,9 +1021,9 @@ fun SettingsScreen(
                 val currentVersion = remember {
                     try {
                         "v" + (context.packageManager
-                            .getPackageInfo(context.packageName, 0).versionName ?: "1.0")
+                            .getPackageInfo(context.packageName, 0).versionName ?: "4.2.0")
                     } catch (_: Exception) {
-                        "v1.0"
+                        "v4.2.0"
                     }
                 }
                 ActionSettingItem(
@@ -505,6 +1038,302 @@ fun SettingsScreen(
     }
 }
 
+// ---------------------------------------------------------------------------
+// Visual Latency Statistics Dashboard (API + Image CDN)
+// ---------------------------------------------------------------------------
+
+@Composable
+private fun VisualLatencyPanel(
+    selectedTab: Int,
+    onSelectTab: (Int) -> Unit,
+    apiResults: List<DomainProbeResult>,
+    cdnResults: List<DomainProbeResult>,
+    selectedApi: String?,
+    selectedCdn: String?,
+    dohEnabled: Boolean,
+    http2Enabled: Boolean,
+    testing: Boolean,
+    onSelectApi: (String) -> Unit,
+    onSelectCdn: (String) -> Unit,
+    onRunTestAndAutoPick: () -> Unit,
+    onRunTestOnly: () -> Unit,
+) {
+    val activeList = if (selectedTab == 0) apiResults else cdnResults
+    val activeSelection = if (selectedTab == 0) selectedApi else selectedCdn
+    val reachableCount = activeList.count { it.success }
+    val fastestMs = activeList.filter { it.success }.minOfOrNull { it.avgMs ?: Double.MAX_VALUE }
+    val maxScaleMs = activeList.mapNotNull { it.avgMs }.maxOrNull()?.coerceAtLeast(250.0) ?: 600.0
+
+    Surface(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp, vertical = 6.dp),
+        shape = RoundedCornerShape(14.dp),
+        color = MaterialTheme.colorScheme.surfaceContainerLow,
+    ) {
+        Column(modifier = Modifier.padding(14.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Icon(
+                        imageVector = Icons.Filled.Speed,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.size(18.dp),
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text(
+                        text = "分流延迟可视化统计",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.Bold,
+                    )
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    if (dohEnabled) MiniTag("DoH", Color(0xFF1565C0))
+                    if (http2Enabled) MiniTag("H2", Color(0xFF2E7D32))
+                }
+            }
+
+            Spacer(modifier = Modifier.height(8.dp))
+
+            // Tab chips: API vs Image CDN
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                FilterChip(
+                    selected = selectedTab == 0,
+                    onClick = { onSelectTab(0) },
+                    label = { Text("API 线路 (${apiResults.size})") },
+                    shape = RoundedCornerShape(16.dp),
+                    colors = FilterChipDefaults.filterChipColors(
+                        selectedContainerColor = MaterialTheme.colorScheme.primary,
+                        selectedLabelColor = MaterialTheme.colorScheme.onPrimary,
+                    ),
+                )
+                FilterChip(
+                    selected = selectedTab == 1,
+                    onClick = { onSelectTab(1) },
+                    label = { Text("图片 CDN (${cdnResults.size})") },
+                    shape = RoundedCornerShape(16.dp),
+                    colors = FilterChipDefaults.filterChipColors(
+                        selectedContainerColor = MaterialTheme.colorScheme.primary,
+                        selectedLabelColor = MaterialTheme.colorScheme.onPrimary,
+                    ),
+                )
+            }
+
+            // Summary strip
+            Text(
+                text = buildString {
+                    append("当前生效：${activeSelection ?: "自动默认"}")
+                    if (activeList.isNotEmpty()) {
+                        append("  ·  可用 $reachableCount/${activeList.size}")
+                        if (fastestMs != null && fastestMs < Double.MAX_VALUE) {
+                            append("  ·  最快 ${fastestMs.toInt()} ms")
+                        }
+                    }
+                },
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(vertical = 4.dp),
+            )
+
+            Spacer(modifier = Modifier.height(6.dp))
+
+            if (activeList.isEmpty()) {
+                Text(
+                    text = "暂无测速数据，点击下方「测速并优选」查看各线路真实延迟柱状图与成功率。",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(vertical = 8.dp),
+                )
+            } else {
+                activeList.forEach { item ->
+                    LatencyVisualBarRow(
+                        item = item,
+                        maxScaleMs = maxScaleMs,
+                        selected = activeSelection == item.domain,
+                        onClick = {
+                            if (selectedTab == 0) onSelectApi(item.domain) else onSelectCdn(item.domain)
+                        },
+                    )
+                    Spacer(modifier = Modifier.height(6.dp))
+                }
+            }
+
+            Spacer(modifier = Modifier.height(8.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Button(
+                    onClick = onRunTestAndAutoPick,
+                    enabled = !testing,
+                    modifier = Modifier.weight(1f),
+                    shape = RoundedCornerShape(10.dp),
+                ) {
+                    if (testing) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(16.dp),
+                            strokeWidth = 2.dp,
+                            color = MaterialTheme.colorScheme.onPrimary,
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text("正在探测…")
+                    } else {
+                        Text("全部测速并优选")
+                    }
+                }
+                OutlinedButton(
+                    onClick = onRunTestOnly,
+                    enabled = !testing,
+                    shape = RoundedCornerShape(10.dp),
+                ) {
+                    Text("仅测速")
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun LatencyVisualBarRow(
+    item: DomainProbeResult,
+    maxScaleMs: Double,
+    selected: Boolean,
+    onClick: () -> Unit,
+) {
+    val barColor = when {
+        !item.success || item.avgMs == null -> Color(0xFFC62828)
+        item.avgMs < 150.0 -> Color(0xFF2E7D32)
+        item.avgMs < 400.0 -> Color(0xFFEF6C00)
+        else -> Color(0xFFC62828)
+    }
+    val targetFraction = if (!item.success || item.avgMs == null) {
+        1f
+    } else {
+        (item.avgMs / maxScaleMs).toFloat().coerceIn(0.08f, 1f)
+    }
+    val animatedFraction by animateFloatAsState(targetValue = targetFraction, label = "latBar")
+
+    Surface(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(onClick = onClick),
+        shape = RoundedCornerShape(10.dp),
+        color = if (selected) {
+            MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.45f)
+        } else {
+            MaterialTheme.colorScheme.surface
+        },
+    ) {
+        Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Surface(
+                    shape = CircleShape,
+                    color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outline.copy(alpha = 0.28f),
+                    modifier = Modifier.size(18.dp),
+                ) {
+                    if (selected) {
+                        Icon(
+                            imageVector = Icons.Filled.Check,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.onPrimary,
+                            modifier = Modifier.size(12.dp),
+                        )
+                    }
+                }
+                Spacer(modifier = Modifier.width(8.dp))
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = item.domain,
+                        style = MaterialTheme.typography.bodyMedium,
+                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    if (item.resolvedIp.isNotBlank()) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            Text(
+                                text = item.resolvedIp,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                            if (item.viaDoh) MiniTag("DoH", Color(0xFF1565C0))
+                            if (item.http2Supported) MiniTag("H2", Color(0xFF2E7D32))
+                        }
+                    }
+                }
+                Spacer(modifier = Modifier.width(6.dp))
+                Column(horizontalAlignment = Alignment.End) {
+                    Text(
+                        text = if (item.success && item.avgMs != null) "${item.avgMs.toInt()} ms" else "超时/不可达",
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = FontWeight.Bold,
+                        color = barColor,
+                    )
+                    val detailText = if (item.success && item.minMs != null && item.maxMs != null) {
+                        "${item.minMs.toInt()}-${item.maxMs.toInt()}ms · ${item.successCount}/${item.totalProbes}"
+                    } else {
+                        "0/${item.totalProbes}"
+                    }
+                    Text(
+                        text = detailText,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            }
+
+            Spacer(modifier = Modifier.height(6.dp))
+
+            // Horizontal proportional latency bar
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(6.dp)
+                    .clip(RoundedCornerShape(3.dp))
+                    .background(MaterialTheme.colorScheme.surfaceVariant),
+            ) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth(animatedFraction)
+                        .fillMaxHeight()
+                        .clip(RoundedCornerShape(3.dp))
+                        .background(barColor.copy(alpha = if (item.success) 0.85f else 0.35f)),
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun MiniTag(text: String, color: Color) {
+    Surface(
+        shape = RoundedCornerShape(4.dp),
+        color = color.copy(alpha = 0.14f),
+    ) {
+        Text(
+            text = text,
+            style = MaterialTheme.typography.labelSmall,
+            color = color,
+            fontWeight = FontWeight.SemiBold,
+            modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp),
+        )
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Reusable Settings Components
+// ---------------------------------------------------------------------------
+
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun ChipGroupSettingItem(
@@ -512,6 +1341,7 @@ private fun ChipGroupSettingItem(
     options: List<Pair<String, String>>,
     selectedKey: String,
     onSelect: (String) -> Unit,
+    subtitle: String = "",
 ) {
     Surface(
         modifier = Modifier
@@ -526,6 +1356,14 @@ private fun ChipGroupSettingItem(
                 style = MaterialTheme.typography.bodyLarge,
                 color = MaterialTheme.colorScheme.onSurface,
             )
+            if (subtitle.isNotBlank()) {
+                Spacer(modifier = Modifier.height(3.dp))
+                Text(
+                    text = subtitle,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
             Spacer(modifier = Modifier.height(8.dp))
             FlowRow(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -543,132 +1381,6 @@ private fun ChipGroupSettingItem(
                         ),
                     )
                 }
-            }
-        }
-    }
-}
-
-@Composable
-private fun DomainToggleRow(
-    title: String,
-    subtitle: String,
-    selected: Boolean,
-    onClick: () -> Unit,
-) {
-    Surface(
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(horizontal = 16.dp, vertical = 2.dp)
-            .clickable(onClick = onClick),
-        shape = RoundedCornerShape(8.dp),
-        color = if (selected) {
-            MaterialTheme.colorScheme.surfaceVariant
-        } else {
-            MaterialTheme.colorScheme.surface
-        },
-    ) {
-        Row(
-            modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Surface(
-                shape = CircleShape,
-                color = if (selected) {
-                    MaterialTheme.colorScheme.onSurface
-                } else {
-                    MaterialTheme.colorScheme.outline.copy(alpha = 0.3f)
-                },
-                modifier = Modifier.size(20.dp),
-            ) {
-                if (selected) {
-                    Icon(
-                        imageVector = Icons.Filled.Check,
-                        contentDescription = null,
-                        tint = MaterialTheme.colorScheme.surface,
-                        modifier = Modifier.size(14.dp),
-                    )
-                }
-            }
-            Spacer(modifier = Modifier.width(12.dp))
-            Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = title,
-                    style = MaterialTheme.typography.bodyLarge,
-                    fontWeight = if (selected) FontWeight.Medium else FontWeight.Normal,
-                    color = MaterialTheme.colorScheme.onSurface,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-                if (subtitle.isNotBlank()) {
-                    Spacer(modifier = Modifier.height(2.dp))
-                    Text(
-                        text = subtitle,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun DomainRow(
-    title: String,
-    latencyText: String?,
-    selected: Boolean,
-    onClick: () -> Unit,
-) {
-    Surface(
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(horizontal = 16.dp, vertical = 2.dp)
-            .clickable(onClick = onClick),
-        shape = RoundedCornerShape(8.dp),
-        color = if (selected) {
-            MaterialTheme.colorScheme.surfaceVariant
-        } else {
-            MaterialTheme.colorScheme.surface
-        },
-    ) {
-        Row(
-            modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Surface(
-                shape = CircleShape,
-                color = if (selected) {
-                    MaterialTheme.colorScheme.onSurface
-                } else {
-                    MaterialTheme.colorScheme.outline.copy(alpha = 0.3f)
-                },
-                modifier = Modifier.size(20.dp),
-            ) {
-                if (selected) {
-                    Icon(
-                        imageVector = Icons.Filled.Check,
-                        contentDescription = null,
-                        tint = MaterialTheme.colorScheme.surface,
-                        modifier = Modifier.size(14.dp),
-                    )
-                }
-            }
-            Spacer(modifier = Modifier.width(12.dp))
-            Text(
-                text = title,
-                style = MaterialTheme.typography.bodyLarge,
-                fontWeight = if (selected) FontWeight.Medium else FontWeight.Normal,
-                color = MaterialTheme.colorScheme.onSurface,
-                modifier = Modifier.weight(1f),
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
-            if (latencyText != null) {
-                Text(
-                    text = latencyText,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
             }
         }
     }

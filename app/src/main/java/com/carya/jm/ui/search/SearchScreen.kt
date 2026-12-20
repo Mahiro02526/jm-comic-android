@@ -48,6 +48,10 @@ fun SearchScreen(
             AppSettings.clearSearchHistory()
             searchHistory = emptyList()
         },
+        onRemoveHistoryItem = { keyword ->
+            AppSettings.removeSearchHistoryItem(keyword)
+            searchHistory = AppSettings.getSearchHistory()
+        },
         onSearchSubmit = { keyword ->
             AppSettings.addSearchHistory(keyword)
             searchHistory = AppSettings.getSearchHistory()

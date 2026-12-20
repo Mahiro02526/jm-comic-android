@@ -335,6 +335,28 @@ class PythonService {
         return invoke("set_proxy", payload)
     }
 
+    /** Apply full network optimization config (routing mode, HTTP/2, DoH, proxy, API & CDN lines). */
+    fun configureNetwork(
+        routingMode: String,
+        proxyUrl: String,
+        apiDomain: String,
+        imageCdn: String,
+        dohEnabled: Boolean,
+        dohUrl: String,
+        http2Enabled: Boolean,
+    ): JSONObject {
+        val payload = JSONObject().apply {
+            put("routing_mode", routingMode)
+            put("proxy", proxyUrl)
+            put("api_domain", apiDomain)
+            put("image_cdn", imageCdn)
+            put("doh_enabled", dohEnabled)
+            put("doh_url", dohUrl)
+            put("http2_enabled", http2Enabled)
+        }
+        return invoke("configure_network", payload)
+    }
+
     /** Fetch 'Must-Watch of the Week' (每周必看) comics. */
     fun getWeeklyMustWatch(weekId: String = "", weekType: String = ""): JSONObject {
         val payload = JSONObject().apply {
@@ -368,6 +390,8 @@ class PythonService {
             "www.cdngwc.net",
             "www.cdngwc.club",
             "www.cdnutc.me",
+            "www.cdnbtd.cc",
+            "www.cdnutc.cc",
         )
 
         fun initialize(platform: AndroidPlatform) {

@@ -13,8 +13,12 @@ import com.carya.jm.data.model.ComicItem
 import com.carya.jm.data.model.Episode
 import com.carya.jm.data.model.parseComicDetail
 import com.carya.jm.data.model.parsePhotoInfo
+import com.carya.jm.data.network.NetworkManager
 import com.carya.jm.data.python.PythonService
+import com.carya.jm.data.settings.AppSettings
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.coroutineScope
+import java.io.File
 import org.json.JSONArray
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
@@ -198,12 +202,21 @@ class ComicDetailViewModel(
                 val info = parsePhotoInfo(infoJson)
                 if (info != null && info.images.isNotEmpty()) {
                     CacheManager.get().cachePhotoInfo(first.id, infoJson.toString())
+                    // 异步通过 Kotlin OkHttp HTTP/2 预热第一章前 6 张原图，不阻塞 Python GIL
+                    val rawDir = File(cacheDir, "photos_raw/${first.id}").also { it.mkdirs() }
                     withContext(Dispatchers.IO) {
-                        python.downloadImagesBatch(
-                            first.id,
-                            info.images.map { it.index },
-                            cacheDir,
-                        )
+                        coroutineScope {
+                            info.images.take(6).forEach { img ->
+                                if (img.url.isNotBlank()) {
+                                    launch(Dispatchers.IO) {
+                                        val target = File(rawDir, img.filename)
+                                        if (!target.exists()) {
+                                            NetworkManager.downloadImageToFile(img.url, target)
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             } catch (_: Exception) {
@@ -260,12 +273,8 @@ class ComicDetailViewModel(
         val detail = _state.value.detail ?: return
         downloadChapters(
             selectedEpisodes = detail.episodes,
-            exportFormat = if (com.carya.jm.data.settings.AppSettings.storeZipToDownloads) {
-                DownloadService.EXPORT_ZIP
-            } else {
-                DownloadService.EXPORT_NONE
-            },
-            imageFormat = com.carya.jm.ui.reader.ImageDescrambler.TARGET_ORIGINAL,
+            exportFormat = AppSettings.defaultDownloadExportFormat,
+            imageFormat = AppSettings.defaultDownloadImageFormat,
         )
     }
 
@@ -411,6 +420,7 @@ class ComicDetailViewModel(
      * 在 IO 线程异步写入，不阻塞导航。
      */
     fun recordReadHistory(chapterId: String, chapterTitle: String) {
+        if (AppSettings.incognitoMode) return
         val detail = _state.value.detail ?: return
         viewModelScope.launch(Dispatchers.IO) {
             CacheManager.get().addHistory(

@@ -7,6 +7,8 @@
 -keep class com.carya.jm.data.model.** { *; }
 -keep class com.carya.jm.data.update.** { *; }
 -keep class com.carya.jm.data.auth.** { *; }
+-keep class com.carya.jm.data.network.** { *; }
+-keep class com.carya.jm.data.backup.** { *; }
 
 # Keep AndroidX / Compose / Navigation / Coil runtime internals
 -keepattributes *Annotation*,Signature,InnerClasses,EnclosingMethod

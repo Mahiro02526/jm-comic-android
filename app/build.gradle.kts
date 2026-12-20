@@ -13,8 +13,8 @@ android {
         applicationId = "com.carya.jm"
         minSdk = 29
         targetSdk = 35
-        versionCode = 3
-        versionName = "4.1.0-hardened"
+        versionCode = 4
+        versionName = "4.2.0-hardened"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
@@ -238,8 +238,10 @@ dependencies {
     implementation(libs.androidx.lifecycle.viewmodel.compose)
     implementation(libs.androidx.navigation.compose)
     implementation(libs.coil.compose)
-    // Coil 2.7 自带 OkHttp（用于图片网络请求）；更新检查/下载也复用它，仅显式声明编译依赖
+    implementation("io.coil-kt:coil-gif:2.7.0")
+    // Coil 2.7 自带 OkHttp（用于图片网络请求）；网络分流/DoH/HTTP2/更新检查统一复用
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
+    implementation("androidx.biometric:biometric:1.1.0")
     implementation("androidx.webkit:webkit:1.11.0")
     testImplementation(libs.junit)
     androidTestImplementation(libs.androidx.junit)
