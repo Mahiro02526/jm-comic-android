@@ -4,6 +4,11 @@ on:
   push:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "GitHub Release tag name (default: hardened-v3.9.3)"
+        required: false
+        default: "hardened-v3.9.3"
 
 permissions:
   contents: write
@@ -16,8 +21,42 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Security regression check
+        run: |
+          set -euo pipefail
+          FAIL=0
+          check_absent() {
+            local desc="$1"
+            local pattern="$2"
+            shift 2
+            if grep -rnE "$pattern" "$@" 2>/dev/null; then
+              echo "::error::Security regression detected: $desc"
+              FAIL=1
+            fi
+          }
+
+          check_absent "REQUEST_INSTALL_PACKAGES permission" "REQUEST_INSTALL_PACKAGES" app/src/main/AndroidManifest.xml
+          check_absent "android:allowBackup=true" 'allowBackup="true"' app/src/main/AndroidManifest.xml
+          check_absent "xinsis.com telemetry endpoint" "xinsis\.com" app/src/
+          check_absent "third-party APK proxy mirrors" "githubcdn\.com|yushu\.de5\.net|gh-proxy\.org" app/src/
+          check_absent "plaintext password persistence" 'putString\("password"|getString\("password"' app/src/
+          check_absent "hardcoded signing password in gradle.properties" "^RELEASE_(STORE|KEY)_PASSWORD=.+" gradle.properties
+
+          for wf in .github/workflows/lanzou-release.yml .github/workflows/upload-apk-to-r2.yml .github/workflows/upload-apk-to-anoncat.yml; do
+            if [ -f "$wf" ]; then
+              echo "::error::Upstream third-party upload workflow reintroduced: $wf"
+              FAIL=1
+            fi
+          done
+
+          if [ "$FAIL" -ne 0 ]; then
+            echo "Aborting build due to security regression(s) above."
+            exit 1
+          fi
+          echo "Security regression check passed."
+
       - name: Set up JDK 21
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: "21"
@@ -38,15 +77,14 @@ jobs:
         run: |
           set -euo pipefail
           if [ -n "$KEYSTORE_B64" ] && [ -n "$STORE_PASS" ] && [ -n "$KEY_ALIAS" ] && [ -n "$KEY_PASS" ]; then
-            echo "$KEYSTORE_B64" | base64 -d > jm-release.jks
+            echo "Using persistent repository signing keystore."
+            echo "$KEYSTORE_B64" | base64 -d > "${GITHUB_WORKSPACE}/jm-release.jks"
             echo "RELEASE_STORE_FILE=${GITHUB_WORKSPACE}/jm-release.jks" >> "$GITHUB_ENV"
             echo "RELEASE_STORE_PASSWORD=$STORE_PASS" >> "$GITHUB_ENV"
             echo "RELEASE_KEY_ALIAS=$KEY_ALIAS" >> "$GITHUB_ENV"
             echo "RELEASE_KEY_PASSWORD=$KEY_PASS" >> "$GITHUB_ENV"
           else
-            # Generate an ephemeral self-signed release keystore so the APK is signed and installable.
-            # Note: For future updates to upgrade in-place without uninstalling, configure
-            # RELEASE_KEYSTORE_BASE64 / RELEASE_STORE_PASSWORD / RELEASE_KEY_ALIAS / RELEASE_KEY_PASSWORD secrets.
+            echo "::warning::Signing secrets not configured; falling back to an ephemeral keystore."
             GEN_PASS=$(openssl rand -hex 16)
             echo "::add-mask::$GEN_PASS"
             keytool -genkeypair -v \
@@ -72,7 +110,7 @@ jobs:
           export CHAQUOPY_BUILD_PYTHON="$(which python3)"
           ./gradlew :app:assembleRelease --no-daemon --stacktrace
 
-      - name: Package APK and checksum
+      - name: Package APK and verify signature
         run: |
           set -euo pipefail
           mkdir -p dist
@@ -85,6 +123,10 @@ jobs:
           (cd dist && sha256sum JM-hardened-arm64-release.apk > JM-hardened-arm64-release.apk.sha256)
           ls -lh dist/
           cat dist/JM-hardened-arm64-release.apk.sha256
+          APKSIGNER=$(find "$ANDROID_SDK_ROOT/build-tools" -name apksigner 2>/dev/null | sort -V | tail -n 1 || true)
+          if [ -n "$APKSIGNER" ]; then
+            "$APKSIGNER" verify --print-certs dist/JM-hardened-arm64-release.apk
+          fi
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
@@ -96,9 +138,9 @@ jobs:
       - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.release_tag || 'hardened-v3.9.3' }}
         run: |
           set -euo pipefail
-          TAG="hardened-v3.9.3"
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" \
               dist/JM-hardened-arm64-release.apk \
@@ -108,6 +150,6 @@ jobs:
             gh release create "$TAG" \
               dist/JM-hardened-arm64-release.apk \
               dist/JM-hardened-arm64-release.apk.sha256 \
-              --title "JM Comic Hardened (v3.9.3)" \
+              --title "JM Comic Hardened ($TAG)" \
               --notes "Security-hardened build of jm-comic-android (removed REQUEST_INSTALL_PACKAGES, third-party APK proxy mirrors, daily xinsis.com telemetry, plaintext password storage, hardcoded keystore credentials; hardened WebView, network security config, and path validation)."
           fi
