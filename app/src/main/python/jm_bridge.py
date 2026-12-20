@@ -1239,6 +1239,178 @@ def download_album_api(payload: dict) -> str:
         return json.dumps({"ok": False, "error": str(exc)})
 
 
+def download_chapters_api(payload: dict) -> str:
+    """Download ONLY the user-selected chapter IDs (photo_ids) for an album.
+
+    Uses the same jmcomic JmDownloader progress/descramble sidecar contract as
+    ``download_album_api``, but downloads strictly the requested ``photo_ids``
+    instead of the entire album.
+    """
+    album_id = str(payload.get("album_id", "")).strip()
+    raw_photo_ids = payload.get("photo_ids") or []
+    output_dir = str(payload.get("output_dir", "")).strip()
+    progress_file = str(payload.get("progress_file", "")).strip()
+    descramble_file = str(payload.get("descramble_file", "")).strip()
+    try:
+        image_threads = max(1, int(payload.get("image_threads", 10)))
+        photo_threads = max(1, int(payload.get("photo_threads", 2)))
+    except (TypeError, ValueError):
+        image_threads, photo_threads = 10, 2
+
+    photo_ids = []
+    seen = set()
+    for pid in raw_photo_ids:
+        s = str(pid or "").strip()
+        if s and s not in seen:
+            seen.add(s)
+            photo_ids.append(s)
+
+    if not album_id or not output_dir or not photo_ids:
+        return json.dumps({"ok": False, "error": "album_id、output_dir 和 photo_ids 不能为空"})
+
+    state = {
+        "status": "downloading",
+        "total_images": 0,
+        "downloaded_images": 0,
+        "total_chapters": len(photo_ids),
+        "current_chapter": 0,
+        "chapter_title": "",
+        "error": None,
+    }
+    state_lock = threading.Lock()
+
+    def write_progress():
+        if not progress_file:
+            return
+        try:
+            with open(progress_file, "w", encoding="utf-8") as f:
+                json.dump(state, f, ensure_ascii=False)
+        except Exception:
+            pass
+
+    try:
+        import time
+        from concurrent.futures import ThreadPoolExecutor
+
+        jmcomic = _ensure_jmcomic()
+        _ensure_client()
+
+        from jmcomic.jm_downloader import JmDownloader
+        from jmcomic.jm_option import DirRule
+
+        option = jmcomic.JmOption.default()
+        option.dir_rule = DirRule("Bd_Pid", base_dir=output_dir)
+        option.download.threading.image = image_threads
+        option.download.threading.photo = photo_threads
+        option.download.image.decode = False
+        option.download.cache = True
+
+        # Pre-fetch selected chapter metadata to compute accurate total image denominator
+        selected_photos = []
+        total_img_count = 0
+        for pid in photo_ids:
+            try:
+                p = _get_photo(pid)
+                selected_photos.append((pid, p))
+                total_img_count += len(getattr(p, "page_arr", []) or [])
+            except Exception:
+                selected_photos.append((pid, None))
+
+        state["total_images"] = total_img_count
+        state["total_chapters"] = len(photo_ids)
+        write_progress()
+
+        class _SelectedChaptersDownloader(JmDownloader):
+            def create_client(self):
+                return _ensure_client()
+
+            def before_photo(self, photo, **kwargs):
+                super().before_photo(photo)
+                with state_lock:
+                    state["current_chapter"] += 1
+                    state["chapter_title"] = str(getattr(photo, "name", "") or "")
+                    write_progress()
+                    if descramble_file:
+                        _merge_descramble_entry(
+                            descramble_file,
+                            str(getattr(photo, "id", "")),
+                            _album_chapter_entry(photo),
+                        )
+
+            def after_image(self, image=None, img_save_path=None, **kwargs):
+                super().after_image(image, img_save_path)
+                with state_lock:
+                    state["downloaded_images"] += 1
+                    write_progress()
+
+        dler = _SelectedChaptersDownloader(option)
+
+        def download_one_photo(pid: str):
+            dler.download_photo(pid)
+
+        if photo_threads > 1 and len(photo_ids) > 1:
+            with ThreadPoolExecutor(max_workers=min(photo_threads, len(photo_ids))) as pool:
+                list(pool.map(download_one_photo, photo_ids))
+        else:
+            for pid in photo_ids:
+                download_one_photo(pid)
+
+        failed_images = len(getattr(dler, "download_failed_image", []))
+        failed_photos = len(getattr(dler, "download_failed_photo", []))
+        state["status"] = "done"
+        write_progress()
+
+        # Build descramble map ONLY for the requested chapter directories
+        descramble_map = {}
+        for pid in photo_ids:
+            chapter_dir = _safe_join(output_dir, pid)
+            if not os.path.isdir(chapter_dir):
+                continue
+            photo = None
+            try:
+                photo = _get_photo(pid)
+            except Exception:
+                photo = None
+            files = []
+            for fn in sorted(os.listdir(chapter_dir)):
+                fp = os.path.join(chapter_dir, fn)
+                if not os.path.isfile(fp):
+                    continue
+                if not fn.lower().endswith((".jpg", ".jpeg", ".png", ".webp", ".gif")):
+                    continue
+                num = _calc_scramble_num(photo, pid, fn) if photo is not None else 0
+                files.append({"filename": fn, "num": num})
+            if files:
+                descramble_map[pid] = {
+                    "title": str(getattr(photo, "name", "") or "") if photo is not None else "",
+                    "files": files,
+                }
+
+        if descramble_file:
+            try:
+                with open(descramble_file, "w", encoding="utf-8") as f:
+                    json.dump(descramble_map, f, ensure_ascii=False)
+            except Exception:
+                pass
+
+        total_files = sum(len(entry["files"]) for entry in descramble_map.values())
+        return json.dumps({
+            "ok": True,
+            "album_id": album_id,
+            "output_dir": output_dir,
+            "total_images": state["total_images"],
+            "total_files": total_files,
+            "chapter_dirs": sorted(descramble_map.keys()),
+            "failed_images": failed_images,
+            "failed_photos": failed_photos,
+        })
+    except Exception as exc:
+        state["status"] = "error"
+        state["error"] = str(exc)
+        write_progress()
+        return json.dumps({"ok": False, "error": str(exc)})
+
+
 # ---------------------------------------------------------------------------
 # Domain speed test
 # ---------------------------------------------------------------------------
@@ -1570,6 +1742,7 @@ _OPERATIONS = {
     "download_images_batch": download_images_batch,
     "download_chapter": download_chapter,
     "download_album_api": download_album_api,
+    "download_chapters_api": download_chapters_api,
     "test_domains": test_domains,
     "set_domain": set_domain,
     "set_proxy": set_proxy,

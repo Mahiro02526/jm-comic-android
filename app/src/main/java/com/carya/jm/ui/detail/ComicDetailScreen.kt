@@ -6,12 +6,17 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.asPaddingValues
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -24,14 +29,21 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.outlined.Circle
 import androidx.compose.material.icons.outlined.FavoriteBorder
 import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.Button
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FilterChipDefaults
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
@@ -49,6 +61,7 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
@@ -71,10 +84,15 @@ import coil.compose.AsyncImage
 import coil.request.ImageRequest
 import com.carya.jm.data.cache.CacheManager
 import com.carya.jm.data.cache.ReadingProgress
+import com.carya.jm.data.download.DownloadManager
 import com.carya.jm.data.download.DownloadProgress
+import com.carya.jm.data.download.DownloadService
+import com.carya.jm.data.settings.AppSettings
 import com.carya.jm.ui.components.BackToTopButton
+import com.carya.jm.ui.reader.ImageDescrambler
 import com.carya.jm.data.model.ComicDetail
 import com.carya.jm.data.model.ComicItem
+import com.carya.jm.data.model.Episode
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -102,9 +120,14 @@ fun ComicDetailScreen(
     val isFavorited by viewModel.isFavorited.collectAsState()
     val commentsState by viewModel.commentsState.collectAsState()
     val progressVersion by CacheManager.get().progressVersion.collectAsState()
+    val downloadsVersion by DownloadManager.get().downloadsVersion.collectAsState()
     val savedProgress = remember(albumId, progressVersion) {
         CacheManager.get().getReadingProgress(albumId)
     }
+    val downloadedChapterIds = remember(albumId, downloadsVersion, downloadProgress.completed) {
+        viewModel.getDownloadedChapterIds()
+    }
+    var showDownloadSheet by remember { mutableStateOf(false) }
     var selectedTab by remember { mutableIntStateOf(0) }
     val listState = rememberLazyListState()
     val scope = rememberCoroutineScope()
@@ -182,14 +205,16 @@ fun ComicDetailScreen(
                                 )
                             }
                         } else {
+                            val allDownloaded = detail.episodes.isNotEmpty() &&
+                                detail.episodes.all { it.id in downloadedChapterIds }
                             IconButton(
-                                onClick = { viewModel.downloadAlbum() },
+                                onClick = { showDownloadSheet = true },
                             ) {
                                 Icon(
-                                    imageVector = if (downloadProgress.completed || viewModel.isDownloaded())
+                                    imageVector = if (allDownloaded)
                                         Icons.Default.Check else Icons.Default.Download,
-                                    contentDescription = if (downloadProgress.completed || viewModel.isDownloaded())
-                                        "已下载" else "下载",
+                                    contentDescription = if (allDownloaded)
+                                        "已全部下载（点击重新选择章节）" else "选择章节下载",
                                 )
                             }
                         }
@@ -272,6 +297,7 @@ fun ComicDetailScreen(
                             ) { ep ->
                                 EpisodeItem(
                                     ep = ep,
+                                    isDownloaded = ep.id in downloadedChapterIds,
                                     onClick = {
                                         viewModel.recordReadHistory(ep.id, ep.title)
                                         onReadChapter(ep.id, detail.episodes)
@@ -532,6 +558,24 @@ fun ComicDetailScreen(
             }
         }
     }
+
+    val currentDetail = state.detail
+    if (showDownloadSheet && currentDetail != null && currentDetail.episodes.isNotEmpty()) {
+        ChapterDownloadSheet(
+            episodes = currentDetail.episodes,
+            downloadedChapterIds = downloadedChapterIds,
+            onDismiss = { showDownloadSheet = false },
+            onConfirm = { selectedEpisodes, exportFormat, imageFormat ->
+                showDownloadSheet = false
+                viewModel.downloadChapters(selectedEpisodes, exportFormat, imageFormat)
+                android.widget.Toast.makeText(
+                    context,
+                    "开始下载所选的 ${selectedEpisodes.size} 个章节",
+                    android.widget.Toast.LENGTH_SHORT,
+                ).show()
+            },
+        )
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -721,6 +765,24 @@ private fun DetailHeader(
             }
         }
     }
+
+    val currentDetail = state.detail
+    if (showDownloadSheet && currentDetail != null && currentDetail.episodes.isNotEmpty()) {
+        ChapterDownloadSheet(
+            episodes = currentDetail.episodes,
+            downloadedChapterIds = downloadedChapterIds,
+            onDismiss = { showDownloadSheet = false },
+            onConfirm = { selectedEpisodes, exportFormat, imageFormat ->
+                showDownloadSheet = false
+                viewModel.downloadChapters(selectedEpisodes, exportFormat, imageFormat)
+                android.widget.Toast.makeText(
+                    context,
+                    "开始下载所选的 ${selectedEpisodes.size} 个章节",
+                    android.widget.Toast.LENGTH_SHORT,
+                ).show()
+            },
+        )
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -809,6 +871,24 @@ private fun CommentItemView(
             }
         }
     }
+
+    val currentDetail = state.detail
+    if (showDownloadSheet && currentDetail != null && currentDetail.episodes.isNotEmpty()) {
+        ChapterDownloadSheet(
+            episodes = currentDetail.episodes,
+            downloadedChapterIds = downloadedChapterIds,
+            onDismiss = { showDownloadSheet = false },
+            onConfirm = { selectedEpisodes, exportFormat, imageFormat ->
+                showDownloadSheet = false
+                viewModel.downloadChapters(selectedEpisodes, exportFormat, imageFormat)
+                android.widget.Toast.makeText(
+                    context,
+                    "开始下载所选的 ${selectedEpisodes.size} 个章节",
+                    android.widget.Toast.LENGTH_SHORT,
+                ).show()
+            },
+        )
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -817,7 +897,8 @@ private fun CommentItemView(
 
 @Composable
 private fun EpisodeItem(
-    ep: com.carya.jm.data.model.Episode,
+    ep: Episode,
+    isDownloaded: Boolean = false,
     onClick: () -> Unit,
 ) {
     Surface(
@@ -845,7 +926,223 @@ private fun EpisodeItem(
                 color = MaterialTheme.colorScheme.onSurface,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f),
             )
+            if (isDownloaded) {
+                Spacer(modifier = Modifier.width(8.dp))
+                Surface(
+                    shape = RoundedCornerShape(6.dp),
+                    color = MaterialTheme.colorScheme.primaryContainer,
+                ) {
+                    Text(
+                        text = "已下载",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onPrimaryContainer,
+                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                    )
+                }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
+@Composable
+private fun ChapterDownloadSheet(
+    episodes: List<Episode>,
+    downloadedChapterIds: Set<String>,
+    onDismiss: () -> Unit,
+    onConfirm: (selected: List<Episode>, exportFormat: String, imageFormat: String) -> Unit,
+) {
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    // Default selection: undownloaded chapters if any, otherwise all chapters
+    var selectedIds by remember(episodes, downloadedChapterIds) {
+        val undownloaded = episodes.filter { it.id !in downloadedChapterIds }.map { it.id }.toSet()
+        mutableStateOf(if (undownloaded.isNotEmpty()) undownloaded else episodes.map { it.id }.toSet())
+    }
+    var exportFormat by remember {
+        mutableStateOf(
+            if (AppSettings.storeZipToDownloads) DownloadService.EXPORT_ZIP else DownloadService.EXPORT_NONE
+        )
+    }
+    var imageFormat by remember { mutableStateOf(ImageDescrambler.TARGET_ORIGINAL) }
+
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheetState,
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(
+                    start = 20.dp,
+                    end = 20.dp,
+                    bottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding() + 16.dp,
+                ),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = "选择下载章节 (${selectedIds.size}/${episodes.size})",
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.Bold,
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    TextButton(onClick = {
+                        selectedIds = episodes.map { it.id }.toSet()
+                    }) { Text("全选") }
+                    TextButton(onClick = {
+                        val all = episodes.map { it.id }.toSet()
+                        selectedIds = all - selectedIds
+                    }) { Text("反选") }
+                    TextButton(onClick = {
+                        selectedIds = emptySet()
+                    }) { Text("清空") }
+                }
+            }
+
+            // Chapter checkbox list
+            LazyColumn(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(if (episodes.size > 6) 260.dp else (episodes.size * 48).coerceAtLeast(56).dp),
+            ) {
+                items(episodes, key = { "dl_${it.id}" }) { ep ->
+                    val checked = ep.id in selectedIds
+                    val alreadyDownloaded = ep.id in downloadedChapterIds
+                    Surface(
+                        onClick = {
+                            selectedIds = if (checked) selectedIds - ep.id else selectedIds + ep.id
+                        },
+                        shape = RoundedCornerShape(8.dp),
+                        color = if (checked) {
+                            MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.45f)
+                        } else {
+                            Color.Transparent
+                        },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(vertical = 2.dp),
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 10.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Icon(
+                                imageVector = if (checked) Icons.Filled.CheckCircle else Icons.Outlined.Circle,
+                                contentDescription = null,
+                                tint = if (checked) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.size(20.dp),
+                            )
+                            Spacer(modifier = Modifier.width(10.dp))
+                            Text(
+                                text = "${ep.index}. ${ep.title.ifBlank { "第 ${ep.index} 话" }}",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurface,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f),
+                            )
+                            if (alreadyDownloaded) {
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Text(
+                                    text = "已下载",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.primary,
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            Spacer(modifier = Modifier.height(12.dp))
+
+            // Export package format selector
+            Text(
+                text = "导出打包格式",
+                style = MaterialTheme.typography.labelLarge,
+                fontWeight = FontWeight.SemiBold,
+                color = MaterialTheme.colorScheme.onSurface,
+            )
+            Spacer(modifier = Modifier.height(6.dp))
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                listOf(
+                    DownloadService.EXPORT_NONE to "仅应用内离线",
+                    DownloadService.EXPORT_CBZ to "CBZ",
+                    DownloadService.EXPORT_ZIP to "ZIP",
+                    DownloadService.EXPORT_PDF to "PDF",
+                ).forEach { (key, label) ->
+                    FilterChip(
+                        selected = exportFormat == key,
+                        onClick = { exportFormat = key },
+                        label = { Text(label) },
+                        shape = RoundedCornerShape(16.dp),
+                        colors = FilterChipDefaults.filterChipColors(
+                            selectedContainerColor = MaterialTheme.colorScheme.primary,
+                            selectedLabelColor = MaterialTheme.colorScheme.onPrimary,
+                        ),
+                    )
+                }
+            }
+
+            Spacer(modifier = Modifier.height(10.dp))
+
+            // Image format conversion selector
+            Text(
+                text = "图片格式转换",
+                style = MaterialTheme.typography.labelLarge,
+                fontWeight = FontWeight.SemiBold,
+                color = MaterialTheme.colorScheme.onSurface,
+            )
+            Spacer(modifier = Modifier.height(6.dp))
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                listOf(
+                    ImageDescrambler.TARGET_ORIGINAL to "保持原格式",
+                    ImageDescrambler.TARGET_WEBP to "WebP",
+                    ImageDescrambler.TARGET_JPG to "JPG",
+                    ImageDescrambler.TARGET_PNG to "PNG",
+                ).forEach { (key, label) ->
+                    FilterChip(
+                        selected = imageFormat == key,
+                        onClick = { imageFormat = key },
+                        label = { Text(label) },
+                        shape = RoundedCornerShape(16.dp),
+                        colors = FilterChipDefaults.filterChipColors(
+                            selectedContainerColor = MaterialTheme.colorScheme.primary,
+                            selectedLabelColor = MaterialTheme.colorScheme.onPrimary,
+                        ),
+                    )
+                }
+            }
+
+            Spacer(modifier = Modifier.height(14.dp))
+
+            Button(
+                onClick = {
+                    val chosen = episodes.filter { it.id in selectedIds }
+                    onConfirm(chosen, exportFormat, imageFormat)
+                },
+                enabled = selectedIds.isNotEmpty(),
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(12.dp),
+            ) {
+                Text(
+                    if (selectedIds.isEmpty()) "请至少选择 1 个章节"
+                    else "开始下载 (${selectedIds.size} 章)"
+                )
+            }
         }
     }
 }
@@ -927,5 +1224,23 @@ private fun LazyTagRow(
                 )
             }
         }
+    }
+
+    val currentDetail = state.detail
+    if (showDownloadSheet && currentDetail != null && currentDetail.episodes.isNotEmpty()) {
+        ChapterDownloadSheet(
+            episodes = currentDetail.episodes,
+            downloadedChapterIds = downloadedChapterIds,
+            onDismiss = { showDownloadSheet = false },
+            onConfirm = { selectedEpisodes, exportFormat, imageFormat ->
+                showDownloadSheet = false
+                viewModel.downloadChapters(selectedEpisodes, exportFormat, imageFormat)
+                android.widget.Toast.makeText(
+                    context,
+                    "开始下载所选的 ${selectedEpisodes.size} 个章节",
+                    android.widget.Toast.LENGTH_SHORT,
+                ).show()
+            },
+        )
     }
 }

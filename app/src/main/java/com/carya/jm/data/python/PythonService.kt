@@ -215,6 +215,30 @@ class PythonService {
     }
 
     /**
+     * Download ONLY the user-selected chapter IDs ([photoIds]) for an album.
+     */
+    fun downloadChaptersApi(
+        albumId: String,
+        photoIds: List<String>,
+        outputDir: String,
+        progressFile: String = "",
+        descrambleFile: String = "",
+        imageThreads: Int = 10,
+        photoThreads: Int = 2,
+    ): JSONObject {
+        val payload = JSONObject().apply {
+            put("album_id", albumId)
+            put("photo_ids", JSONArray(photoIds))
+            put("output_dir", outputDir)
+            put("progress_file", progressFile)
+            put("descramble_file", descrambleFile)
+            put("image_threads", imageThreads)
+            put("photo_threads", photoThreads)
+        }
+        return invoke("download_chapters_api", payload)
+    }
+
+    /**
      * Search for comics by keyword.
      * [mainTag]: 0=站内, 1=作品, 2=作者, 3=标签, 4=演员.
      * Must be called on a background thread.

@@ -3,6 +3,9 @@ package com.carya.jm.data.download
 import android.content.Context
 import android.provider.MediaStore
 import com.carya.jm.data.model.Episode
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
@@ -34,6 +37,8 @@ data class DownloadProgress(
 class DownloadManager private constructor(private val context: Context) {
 
     private val metadataFile = File(context.filesDir, "downloaded_comics.json")
+    private val _downloadsVersion = MutableStateFlow(0)
+    val downloadsVersion: StateFlow<Int> = _downloadsVersion.asStateFlow()
 
     companion object {
         @Volatile
@@ -73,7 +78,7 @@ class DownloadManager private constructor(private val context: Context) {
         return target
     }
 
-    /** 离线阅读图片目录: filesDir/offline_comics/{albumId}/{photoId}/ *.webp */
+    /** 离线阅读图片目录: filesDir/offline_comics/{albumId}/{photoId}/ *.webp|jpg|png */
     fun getOfflineDir(albumId: String): File {
         val root = File(context.filesDir, "offline_comics").also { it.mkdirs() }
         return safeChild(root, sanitizeId(albumId)).also { it.mkdirs() }
@@ -81,6 +86,45 @@ class DownloadManager private constructor(private val context: Context) {
 
     fun getOfflineChapterDir(albumId: String, photoId: String): File =
         safeChild(getOfflineDir(albumId), sanitizeId(photoId)).also { it.mkdirs() }
+
+    /** 返回该漫画在本地已有离线图片的章节 photoId 集合。 */
+    fun getDownloadedChapterIds(albumId: String): Set<String> {
+        val result = mutableSetOf<String>()
+        try {
+            val dir = File(File(context.filesDir, "offline_comics"), sanitizeId(albumId))
+            if (dir.isDirectory) {
+                dir.listFiles()?.forEach { sub ->
+                    if (sub.isDirectory) {
+                        val hasImg = sub.listFiles()?.any { f ->
+                            f.isFile && f.extension.lowercase() in setOf("webp", "jpg", "jpeg", "png")
+                        } == true
+                        if (hasImg) result.add(sub.name)
+                    }
+                }
+            }
+        } catch (_: Exception) {
+        }
+        return result
+    }
+
+    /** 统计该漫画当前已下载的离线图片总数。 */
+    fun countOfflineImages(albumId: String): Int {
+        var count = 0
+        try {
+            val dir = File(File(context.filesDir, "offline_comics"), sanitizeId(albumId))
+            if (dir.isDirectory) {
+                dir.listFiles()?.forEach { sub ->
+                    if (sub.isDirectory) {
+                        count += sub.listFiles()?.count { f ->
+                            f.isFile && f.extension.lowercase() in setOf("webp", "jpg", "jpeg", "png")
+                        } ?: 0
+                    }
+                }
+            }
+        } catch (_: Exception) {
+        }
+        return count
+    }
 
     fun getDownloads(): List<DownloadedComic> {
         if (!metadataFile.exists()) return emptyList()
@@ -110,7 +154,7 @@ class DownloadManager private constructor(private val context: Context) {
                     totalImages = json.optInt("totalImages"),
                 )
             }
-        } catch (e: Exception) {
+        } catch (_: Exception) {
             emptyList()
         }
     }
@@ -118,32 +162,50 @@ class DownloadManager private constructor(private val context: Context) {
     fun isDownloaded(albumId: String): Boolean =
         getDownloads().any { it.albumId == albumId }
 
+    /**
+     * 添加或合并已下载的章节记录。
+     * 同一本漫画分批下载不同章节时，会合并已下载章节列表而非覆盖旧章节。
+     */
     fun addDownload(comic: DownloadedComic) {
-        val list = getDownloads().filter { it.albumId != comic.albumId }.toMutableList()
-        list.add(comic)
+        val existingList = getDownloads()
+        val prev = existingList.find { it.albumId == comic.albumId }
+        val mergedEpisodes = if (prev != null) {
+            val byId = LinkedHashMap<String, Episode>()
+            prev.episodes.forEach { byId[it.id] = it }
+            comic.episodes.forEach { byId[it.id] = it }
+            byId.values.sortedWith(
+                compareBy<Episode>({ it.index.toIntOrNull() ?: Int.MAX_VALUE }, { it.id }),
+            )
+        } else {
+            comic.episodes
+        }
+        val actualCount = countOfflineImages(comic.albumId).takeIf { it > 0 } ?: comic.totalImages
+        val merged = comic.copy(
+            episodes = mergedEpisodes,
+            totalImages = actualCount,
+        )
+        val list = existingList.filter { it.albumId != comic.albumId }.toMutableList()
+        list.add(0, merged)
         saveDownloads(list)
+        _downloadsVersion.value += 1
     }
 
     fun removeDownload(albumId: String) {
-        // Find the comic title before removing metadata (needed for ZIP cleanup)
         val comic = getDownloads().find { it.albumId == albumId }
         val list = getDownloads().filter { it.albumId != albumId }
         saveDownloads(list)
 
-        // 1. Delete offline reading image directory
         getOfflineDir(albumId).deleteRecursively()
 
-        // 2. Delete internal ZIP copy (filesDir/downloads/{title}.zip)
         if (comic != null) {
             val downloadsDir = File(context.filesDir, "downloads")
-            val zipFile = safeChild(downloadsDir, "${sanitizeFileName(comic.title)}.zip")
-            zipFile.delete()
+            val safe = sanitizeFileName(comic.title)
+            listOf("zip", "cbz", "pdf").forEach { ext ->
+                safeChild(downloadsDir, "$safe.$ext").delete()
+                deleteExportFromMediaStore("$safe.$ext")
+            }
         }
-
-        // 3. Delete ZIP from MediaStore Downloads (public Downloads/JM/ directory)
-        if (comic != null) {
-            deleteZipFromMediaStore(comic.title)
-        }
+        _downloadsVersion.value += 1
     }
 
     fun removeDownloads(albumIds: List<String>) {
@@ -154,30 +216,24 @@ class DownloadManager private constructor(private val context: Context) {
 
         albumIds.forEach { getOfflineDir(it).deleteRecursively() }
 
-        // Delete ZIP files for each removed comic
         val downloadsDir = File(context.filesDir, "downloads")
         for (comic in toRemove) {
-            val zipFile = safeChild(downloadsDir, "${sanitizeFileName(comic.title)}.zip")
-            zipFile.delete()
-            deleteZipFromMediaStore(comic.title)
+            val safe = sanitizeFileName(comic.title)
+            listOf("zip", "cbz", "pdf").forEach { ext ->
+                safeChild(downloadsDir, "$safe.$ext").delete()
+                deleteExportFromMediaStore("$safe.$ext")
+            }
         }
+        _downloadsVersion.value += 1
     }
 
-    /**
-     * Delete a ZIP file from the public Downloads/JM/ directory via MediaStore.
-     * Queries MediaStore for entries matching the comic title and deletes them.
-     */
-    private fun deleteZipFromMediaStore(title: String) {
-        val safeTitle = sanitizeFileName(title)
-        val displayName = "${safeTitle}.zip"
-
+    private fun deleteExportFromMediaStore(displayName: String) {
         try {
             val collection = MediaStore.Downloads.EXTERNAL_CONTENT_URI
             val selection = "${MediaStore.MediaColumns.DISPLAY_NAME} = ?"
             val selectionArgs = arrayOf(displayName)
             context.contentResolver.delete(collection, selection, selectionArgs)
         } catch (_: Exception) {
-            // MediaStore deletion may fail on some devices; ignore silently
         }
     }
 

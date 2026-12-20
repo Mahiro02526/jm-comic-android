@@ -232,10 +232,16 @@ class ComicDetailViewModel(
 
     fun isDownloaded(): Boolean = DownloadManager.get().isDownloaded(albumId)
 
-    fun downloadAlbum() {
+    fun getDownloadedChapterIds(): Set<String> =
+        DownloadManager.get().getDownloadedChapterIds(albumId)
+
+    fun downloadChapters(
+        selectedEpisodes: List<Episode>,
+        exportFormat: String,
+        imageFormat: String,
+    ) {
         val detail = _state.value.detail ?: return
-        if (detail.episodes.isEmpty()) return
-        // 多本并发下载：只禁止同一本的重复下载，其它漫画可同时下载
+        if (selectedEpisodes.isEmpty()) return
         if (DownloadService.activeDownloads.value[detail.id]?.isDownloading == true) return
 
         DownloadService.startDownload(
@@ -244,7 +250,22 @@ class ComicDetailViewModel(
             title = detail.title,
             author = detail.author,
             coverUrl = detail.coverUrl,
-            episodes = detail.episodes,
+            episodes = selectedEpisodes,
+            exportFormat = exportFormat,
+            imageFormat = imageFormat,
+        )
+    }
+
+    fun downloadAlbum() {
+        val detail = _state.value.detail ?: return
+        downloadChapters(
+            selectedEpisodes = detail.episodes,
+            exportFormat = if (com.carya.jm.data.settings.AppSettings.storeZipToDownloads) {
+                DownloadService.EXPORT_ZIP
+            } else {
+                DownloadService.EXPORT_NONE
+            },
+            imageFormat = com.carya.jm.ui.reader.ImageDescrambler.TARGET_ORIGINAL,
         )
     }
 

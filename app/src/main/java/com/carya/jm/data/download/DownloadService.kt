@@ -8,6 +8,9 @@ import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.graphics.BitmapFactory
+import android.graphics.Rect
+import android.graphics.pdf.PdfDocument
 import android.os.Build
 import android.os.Environment
 import android.os.IBinder
@@ -36,7 +39,6 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import kotlin.coroutines.coroutineContext
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
@@ -45,24 +47,17 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
+import kotlin.coroutines.coroutineContext
 
 /**
- * 前台下载服务：支持**多本漫画同时下载**。
- *
- * 每个 album 一个独立 job 和进度条目（[activeDownloads] 以 albumId 为键），
- * 任意一本完成/失败/取消都不影响其它下载。前台通知是汇总条，
- * 每本还有一个独立的下载进度通知。
+ * 前台下载服务：支持多本漫画并发下载、按选中章节下载、图片格式转换（原始/WebP/JPG/PNG）
+ * 以及导出为 CBZ / ZIP / PDF。
  */
 class DownloadService : Service() {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-
-    /** albumId -> 正在运行的下载协程 */
     private val jobs = mutableMapOf<String, Job>()
-
-    /** albumId -> 当前进度（下载中 / 完成 / 出错都先留在表里，3 秒后清理） */
     private val progressMap = ConcurrentHashMap<String, DownloadProgress>()
-
     private lateinit var notificationManager: NotificationManager
 
     override fun onCreate() {
@@ -90,23 +85,32 @@ class DownloadService : Service() {
                     stopSelf()
                     return START_NOT_STICKY
                 }
-                val title = intent?.getStringExtra(EXTRA_TITLE) ?: "漫画下载"
-                val author = intent?.getStringExtra(EXTRA_AUTHOR) ?: ""
-                val coverUrl = intent?.getStringExtra(EXTRA_COVER_URL) ?: ""
-                val episodesJson = intent?.getStringExtra(EXTRA_EPISODES) ?: "[]"
+                val title = intent.getStringExtra(EXTRA_TITLE) ?: "漫画下载"
+                val author = intent.getStringExtra(EXTRA_AUTHOR) ?: ""
+                val coverUrl = intent.getStringExtra(EXTRA_COVER_URL) ?: ""
+                val episodesJson = intent.getStringExtra(EXTRA_EPISODES) ?: "[]"
+                val exportFormat = intent.getStringExtra(EXTRA_EXPORT_FORMAT)
+                    ?: if (AppSettings.storeZipToDownloads) EXPORT_ZIP else EXPORT_NONE
+                val imageFormat = intent.getStringExtra(EXTRA_IMAGE_FORMAT)
+                    ?: ImageDescrambler.TARGET_ORIGINAL
 
-                // 同一本已在下载则忽略重复请求
                 if (jobs.containsKey(albumId)) return START_NOT_STICKY
 
-                // 第一个下载启动前台服务（汇总通知）
                 if (progressMap.isEmpty()) {
                     startForegroundCompat()
                 }
 
                 jobs[albumId] = scope.launch {
                     try {
-                        downloadComic(albumId, title, author, coverUrl, episodesJson)
-                        // 成功后 scheduleFinish 在 downloadComic 内触发
+                        downloadSelectedChapters(
+                            albumId = albumId,
+                            title = title,
+                            author = author,
+                            coverUrl = coverUrl,
+                            episodesJson = episodesJson,
+                            exportFormat = exportFormat,
+                            imageFormat = imageFormat,
+                        )
                     } catch (e: CancellationException) {
                         throw e
                     } catch (e: Exception) {
@@ -136,7 +140,6 @@ class DownloadService : Service() {
         notificationManager.cancel(notificationId(albumId))
     }
 
-    /** 没有任何进行中下载时停止前台与自身。 */
     private fun maybeStopSelf() {
         if (jobs.isEmpty() && progressMap.values.none { it.isDownloading }) {
             stopForeground(STOP_FOREGROUND_REMOVE)
@@ -146,10 +149,6 @@ class DownloadService : Service() {
         }
     }
 
-    /**
-     * 下载结束（成功或失败）后：把最终状态保留 3 秒供 UI 读取，
-     * 然后移除该本进度；若没有其它下载则停止服务。
-     */
     private fun scheduleFinish(albumId: String) {
         scope.launch {
             delay(FINISH_RETAIN_MS)
@@ -171,24 +170,15 @@ class DownloadService : Service() {
         _activeDownloads.value = progressMap.toMap()
     }
 
-    /**
-     * Download the whole album through jmcomic's official `download_album`
-     * (Python `download_album_api`): jmcomic downloads chapters on parallel
-     * workers (photo threads) and each chapter's images on an image thread
-     * pool. Raw scrambled images land in {offlineDir}/{photoId}/{filename}.
-     *
-     * The Python call blocks until everything is downloaded, so it runs on its
-     * own IO coroutine while a poller reads the progress sidecar for real-time
-     * UI/notification updates. Afterwards every raw image is descrambled in
-     * place (ImageDescrambler), then everything is zipped and exported.
-     */
     @OptIn(ExperimentalCoroutinesApi::class)
-    private suspend fun downloadComic(
+    private suspend fun downloadSelectedChapters(
         albumId: String,
         title: String,
         author: String,
         coverUrl: String,
         episodesJson: String,
+        exportFormat: String,
+        imageFormat: String,
     ) {
         val episodes = parseEpisodes(JSONArray(episodesJson))
         if (episodes.isEmpty()) {
@@ -203,7 +193,6 @@ class DownloadService : Service() {
         val safeAlbumId = albumId.trim().replace(Regex("[^A-Za-z0-9_-]"), "_")
             .ifEmpty { throw IllegalArgumentException("Invalid albumId") }
 
-        // Per-album sidecar files written by the Python side.
         val progressFile = File(cacheDir, "download_progress_$safeAlbumId.json")
         val descrambleFile = File(cacheDir, "download_descramble_$safeAlbumId.json")
         progressFile.delete()
@@ -222,17 +211,18 @@ class DownloadService : Service() {
         updateAlbumNotification(albumId, title, 0, episodes.size, 0, 0)
         updateSummaryNotification()
 
-        // Phase 1: one blocking downloadAlbumApi call; while jmcomic downloads,
-        // poll the progress sidecar AND descramble finished files concurrently.
         val workerPool = Dispatchers.IO.limitedParallelism(
             Runtime.getRuntime().availableProcessors().coerceIn(2, 4)
         )
         val processedPaths = ConcurrentHashMap.newKeySet<String>()
         val processedCount = AtomicInteger(0)
 
+        val selectedPhotoIds = episodes.map { it.id }
+
         val download = scope.async(Dispatchers.IO) {
-            python.downloadAlbumApi(
+            python.downloadChaptersApi(
                 albumId = albumId,
+                photoIds = selectedPhotoIds,
                 outputDir = offlineDir.absolutePath,
                 progressFile = progressFile.absolutePath,
                 descrambleFile = descrambleFile.absolutePath,
@@ -257,7 +247,7 @@ class DownloadService : Service() {
                     updateAlbumNotification(
                         albumId,
                         title,
-                        cur.currentChapter + 1,
+                        cur.currentChapter.coerceAtLeast(1),
                         episodes.size,
                         cur.downloadedImages,
                         cur.totalImages,
@@ -268,10 +258,6 @@ class DownloadService : Service() {
             }
         }
 
-        // Descramble worker: Python writes each chapter's {filename, num} map
-        // entry in before_photo (chapter start), so as soon as a chapter's raw
-        // files land on disk we can descramble them — in parallel with download.
-        // The worker stops when the download is done and nothing is left to do.
         val worker = scope.launch {
             try {
                 while (isActive) {
@@ -281,7 +267,7 @@ class DownloadService : Service() {
                         processedPaths,
                     )
                     if (work.isNotEmpty()) {
-                        processBatch(albumId, work, workerPool, processedPaths, processedCount)
+                        processBatch(albumId, work, imageFormat, workerPool, processedPaths, processedCount)
                     } else if (download.isCompleted) {
                         break
                     } else {
@@ -291,8 +277,6 @@ class DownloadService : Service() {
             } catch (e: CancellationException) {
                 throw e
             } catch (_: Exception) {
-                // Ignore worker-side errors; the final drain + failure checks
-                // below surface any real problem.
             }
         }
 
@@ -305,8 +289,6 @@ class DownloadService : Service() {
             poller.cancel()
         }
 
-        // Phase 2: drain whatever the worker hasn't processed yet (files that
-        // landed right at the end, or chapters whose map entry arrived late).
         worker.join()
         val descrambleMap = readDescrambleMap(descrambleFile)
         val totalImages = descrambleMap.values.sumOf { it.files.size }
@@ -324,7 +306,7 @@ class DownloadService : Service() {
         )
         val leftover = collectPendingWork(descrambleMap, offlineDir, processedPaths)
         if (leftover.isNotEmpty()) {
-            processBatch(albumId, leftover, workerPool, processedPaths, processedCount)
+            processBatch(albumId, leftover, imageFormat, workerPool, processedPaths, processedCount)
         }
         worker.cancel()
 
@@ -336,19 +318,34 @@ class DownloadService : Service() {
             throw Exception("图片处理失败，请重试")
         }
 
-        // Phase 3: optionally pack ZIP into the public Downloads folder
-        // (setting "在下载目录保存副本", default off — internal copy only).
-        if (AppSettings.storeZipToDownloads) {
+        // Phase 3: optional format export (CBZ / ZIP / PDF) to public Downloads/JM/
+        if (exportFormat != EXPORT_NONE) {
             val cur = progressMap[albumId] ?: DownloadProgress(albumId = albumId, title = title)
             updateProgress(
                 albumId,
                 cur.copy(
-                    chapterTitle = "正在打包…",
+                    chapterTitle = "正在导出 ${exportFormat.uppercase()}…",
                     downloadedImages = totalProcessed,
                 ),
             )
-            val zipFile = createZip(offlineDir, title)
-            saveZipToDownloads(zipFile, title)
+            val chapterDirs = episodes.mapNotNull { ep ->
+                val d = File(offlineDir, ep.id)
+                if (d.isDirectory) ep to d else null
+            }
+            when (exportFormat) {
+                EXPORT_CBZ -> {
+                    val file = createArchive(chapterDirs, title, "cbz")
+                    saveFileToDownloads(file, title, "cbz", "application/vnd.comicbook+zip")
+                }
+                EXPORT_ZIP -> {
+                    val file = createArchive(chapterDirs, title, "zip")
+                    saveFileToDownloads(file, title, "zip", "application/zip")
+                }
+                EXPORT_PDF -> {
+                    val file = createPdf(chapterDirs, title)
+                    saveFileToDownloads(file, title, "pdf", "application/pdf")
+                }
+            }
         }
 
         DownloadManager.get().addDownload(
@@ -377,7 +374,7 @@ class DownloadService : Service() {
             ),
         )
 
-        showCompleteNotification(albumId, title)
+        showCompleteNotification(albumId, title, exportFormat)
         updateSummaryNotification()
         scheduleFinish(albumId)
     }
@@ -402,7 +399,6 @@ class DownloadService : Service() {
         val num: Int,
     )
 
-    /** One file scheduled for descrambling. */
     private data class DescrambleWork(
         val file: File,
         val num: Int,
@@ -454,11 +450,6 @@ class DownloadService : Service() {
         }
     }
 
-    /**
-     * Collect files that are mapped, already on disk, and not yet processed.
-     * Files are claimed (added to [processedPaths]) here so concurrent
-     * collectors never schedule the same file twice.
-     */
     private fun collectPendingWork(
         map: LinkedHashMap<String, DescrambleChapter>,
         offlineDir: File,
@@ -483,10 +474,10 @@ class DownloadService : Service() {
         return work
     }
 
-    /** Descramble a batch of files in parallel (bounded pool), updating progress. */
     private suspend fun processBatch(
         albumId: String,
         work: List<DescrambleWork>,
+        imageFormat: String,
         pool: CoroutineDispatcher,
         processedPaths: MutableSet<String>,
         processedCount: AtomicInteger,
@@ -498,15 +489,24 @@ class DownloadService : Service() {
                         coroutineContext.ensureActive()
                         val rawFile = w.file
                         if (rawFile.exists()) {
-                            val tmpFile = File(rawFile.parentFile, "tmp_${rawFile.name}")
-                            if (ImageDescrambler.descramble(rawFile.absolutePath, tmpFile.absolutePath, w.num)) {
+                            val targetName = ImageDescrambler.targetFileName(rawFile.name, imageFormat)
+                            val targetFile = File(rawFile.parentFile, targetName)
+                            val tmpFile = File(rawFile.parentFile, "tmp_$targetName")
+                            if (ImageDescrambler.descramble(
+                                    rawPath = rawFile.absolutePath,
+                                    outputPath = tmpFile.absolutePath,
+                                    num = w.num,
+                                    targetFormat = imageFormat,
+                                )
+                            ) {
                                 rawFile.delete()
-                                tmpFile.renameTo(rawFile)
+                                if (targetFile.exists() && targetFile != tmpFile) {
+                                    targetFile.delete()
+                                }
+                                tmpFile.renameTo(targetFile)
                                 processedCount.incrementAndGet()
                             } else {
                                 tmpFile.delete()
-                                // Release the claim so the final drain can retry
-                                // with the complete (post-download) map.
                                 processedPaths.remove(rawFile.absolutePath)
                             }
                         }
@@ -528,7 +528,7 @@ class DownloadService : Service() {
             )
         }
 
-    private fun sanitizeZipTitle(title: String): String {
+    private fun sanitizeExportTitle(title: String): String {
         val cleaned = title
             .replace(Regex("[\\\\/:*?\"<>|]"), "_")
             .replace("..", "_")
@@ -536,29 +536,94 @@ class DownloadService : Service() {
         return cleaned.ifEmpty { "comic" }
     }
 
-    private fun createZip(sourceDir: File, title: String): File {
+    /** Create a ZIP or CBZ archive containing ONLY the selected chapters. */
+    private fun createArchive(
+        chapterDirs: List<Pair<Episode, File>>,
+        title: String,
+        ext: String,
+    ): File {
         val downloadsDir = File(filesDir, "downloads").also { it.mkdirs() }
-        val safeTitle = sanitizeZipTitle(title)
-        val zipFile = File(downloadsDir, "${safeTitle}.zip")
+        val safeTitle = sanitizeExportTitle(title)
+        val archiveFile = File(downloadsDir, "$safeTitle.$ext")
 
-        ZipOutputStream(zipFile.outputStream().buffered()).use { zos ->
-            sourceDir.walkTopDown().forEach { file ->
-                if (file.isFile) {
-                    val relativePath = file.relativeTo(sourceDir).path
-                    zos.putNextEntry(ZipEntry(relativePath))
-                    FileInputStream(file).use { fis -> fis.copyTo(zos) }
+        ZipOutputStream(archiveFile.outputStream().buffered()).use { zos ->
+            chapterDirs.forEachIndexed { idx, (ep, dir) ->
+                val folderName = if (chapterDirs.size == 1) {
+                    ""
+                } else {
+                    val safeEp = sanitizeExportTitle(ep.title.ifBlank { "Chapter_${ep.index}" })
+                    String.format("%03d_%s/", idx + 1, safeEp)
+                }
+                val images = dir.listFiles()
+                    ?.filter { it.isFile && it.extension.lowercase() in setOf("webp", "jpg", "jpeg", "png") }
+                    ?.sortedBy { it.name }
+                    ?: emptyList()
+                for (img in images) {
+                    zos.putNextEntry(ZipEntry(folderName + img.name))
+                    FileInputStream(img).use { fis -> fis.copyTo(zos) }
                     zos.closeEntry()
                 }
             }
         }
-        return zipFile
+        return archiveFile
     }
 
-    private fun saveZipToDownloads(zipFile: File, title: String) {
-        val safeTitle = sanitizeZipTitle(title)
+    /** Create a multi-page PDF document containing ONLY the selected chapters (memory-safe streaming). */
+    private fun createPdf(
+        chapterDirs: List<Pair<Episode, File>>,
+        title: String,
+    ): File {
+        val downloadsDir = File(filesDir, "downloads").also { it.mkdirs() }
+        val safeTitle = sanitizeExportTitle(title)
+        val pdfFile = File(downloadsDir, "$safeTitle.pdf")
+
+        val pdf = PdfDocument()
+        var pageNumber = 1
+        try {
+            for ((_, dir) in chapterDirs) {
+                val images = dir.listFiles()
+                    ?.filter { it.isFile && it.extension.lowercase() in setOf("webp", "jpg", "jpeg", "png") }
+                    ?.sortedBy { it.name }
+                    ?: continue
+                for (img in images) {
+                    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                    BitmapFactory.decodeFile(img.absolutePath, bounds)
+                    if (bounds.outWidth <= 0 || bounds.outHeight <= 0) continue
+
+                    // Cap page width at 1200px to keep PDF size & RAM bounded on mobile
+                    val maxWidth = 1200
+                    var sample = 1
+                    while (bounds.outWidth / (sample * 2) >= maxWidth) {
+                        sample *= 2
+                    }
+                    val decodeOpts = BitmapFactory.Options().apply { inSampleSize = sample }
+                    val bmp = BitmapFactory.decodeFile(img.absolutePath, decodeOpts) ?: continue
+                    try {
+                        val pageW = bmp.width.coerceAtMost(maxWidth)
+                        val pageH = ((bmp.height.toFloat() / bmp.width.toFloat()) * pageW).toInt().coerceAtLeast(1)
+                        val pageInfo = PdfDocument.PageInfo.Builder(pageW, pageH, pageNumber++).create()
+                        val page = pdf.startPage(pageInfo)
+                        page.canvas.drawBitmap(bmp, null, Rect(0, 0, pageW, pageH), null)
+                        pdf.finishPage(page)
+                    } finally {
+                        bmp.recycle()
+                    }
+                }
+            }
+            pdfFile.outputStream().buffered().use { out ->
+                pdf.writeTo(out)
+            }
+        } finally {
+            pdf.close()
+        }
+        return pdfFile
+    }
+
+    private fun saveFileToDownloads(file: File, title: String, ext: String, mimeType: String) {
+        val safeTitle = sanitizeExportTitle(title)
         val values = ContentValues().apply {
-            put(MediaStore.MediaColumns.DISPLAY_NAME, "${safeTitle}.zip")
-            put(MediaStore.MediaColumns.MIME_TYPE, "application/zip")
+            put(MediaStore.MediaColumns.DISPLAY_NAME, "$safeTitle.$ext")
+            put(MediaStore.MediaColumns.MIME_TYPE, mimeType)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/JM")
             }
@@ -566,7 +631,7 @@ class DownloadService : Service() {
         val collection = MediaStore.Downloads.EXTERNAL_CONTENT_URI
         val uri = contentResolver.insert(collection, values) ?: return
         contentResolver.openOutputStream(uri)?.use { out ->
-            FileInputStream(zipFile).use { fis -> fis.copyTo(out) }
+            FileInputStream(file).use { fis -> fis.copyTo(out) }
         }
     }
 
@@ -586,7 +651,6 @@ class DownloadService : Service() {
     private fun notificationId(albumId: String): Int =
         NOTIFICATION_ID + (albumId.hashCode() and 0x7fffffff) % 10000 + 1
 
-    /** 每本独立的下载进度通知。 */
     private fun buildAlbumNotification(
         title: String,
         chapter: Int,
@@ -628,7 +692,6 @@ class DownloadService : Service() {
         )
     }
 
-    /** 前台汇总通知：显示正在下载的漫画数量与总进度。 */
     private fun buildSummaryNotification(): Notification {
         val active = progressMap.values.filter { it.isDownloading }
         val count = active.size
@@ -658,10 +721,16 @@ class DownloadService : Service() {
         notificationManager.notify(NOTIFICATION_ID, buildSummaryNotification())
     }
 
-    private fun showCompleteNotification(albumId: String, title: String) {
+    private fun showCompleteNotification(albumId: String, title: String, exportFormat: String) {
+        val text = when (exportFormat) {
+            EXPORT_CBZ -> "已保存离线并导出 CBZ 到 Downloads/JM"
+            EXPORT_ZIP -> "已保存离线并导出 ZIP 到 Downloads/JM"
+            EXPORT_PDF -> "已保存离线并导出 PDF 到 Downloads/JM"
+            else -> "所选章节已保存到离线书架"
+        }
         val notification = NotificationCompat.Builder(this, CHANNEL_ID)
             .setContentTitle("下载完成: $title")
-            .setContentText("漫画已保存到下载目录")
+            .setContentText(text)
             .setSmallIcon(android.R.drawable.stat_sys_download_done)
             .setAutoCancel(true)
             .build()
@@ -698,11 +767,15 @@ class DownloadService : Service() {
         const val EXTRA_AUTHOR = "author"
         const val EXTRA_COVER_URL = "coverUrl"
         const val EXTRA_EPISODES = "episodes"
+        const val EXTRA_EXPORT_FORMAT = "exportFormat"
+        const val EXTRA_IMAGE_FORMAT = "imageFormat"
 
-        /** How often the progress sidecar is polled while jmcomic downloads. */
+        const val EXPORT_NONE = "none"
+        const val EXPORT_CBZ = "cbz"
+        const val EXPORT_ZIP = "zip"
+        const val EXPORT_PDF = "pdf"
+
         private const val PROGRESS_POLL_MS = 400L
-
-        /** 下载结束后保留完成/错误进度条目的时长（供 UI 读取）。 */
         private const val FINISH_RETAIN_MS = 3000L
 
         private val _activeDownloads = MutableStateFlow<Map<String, DownloadProgress>>(emptyMap())
@@ -715,10 +788,12 @@ class DownloadService : Service() {
             author: String,
             coverUrl: String,
             episodes: List<Episode>,
+            exportFormat: String = if (AppSettings.storeZipToDownloads) EXPORT_ZIP else EXPORT_NONE,
+            imageFormat: String = ImageDescrambler.TARGET_ORIGINAL,
         ) {
             val episodesJson = JSONArray().apply {
                 episodes.forEach { ep ->
-                    put(org.json.JSONObject().apply {
+                    put(JSONObject().apply {
                         put("id", ep.id)
                         put("index", ep.index)
                         put("title", ep.title)
@@ -733,11 +808,12 @@ class DownloadService : Service() {
                 putExtra(EXTRA_AUTHOR, author)
                 putExtra(EXTRA_COVER_URL, coverUrl)
                 putExtra(EXTRA_EPISODES, episodesJson)
+                putExtra(EXTRA_EXPORT_FORMAT, exportFormat)
+                putExtra(EXTRA_IMAGE_FORMAT, imageFormat)
             }
             ContextCompat.startForegroundService(context, intent)
         }
 
-        /** 取消指定漫画的下载；albumId 为空时取消全部。 */
         fun cancelDownload(context: Context, albumId: String? = null) {
             val intent = Intent(context, DownloadService::class.java).apply {
                 action = ACTION_CANCEL

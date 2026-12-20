@@ -20,6 +20,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.outlined.Circle
@@ -165,7 +166,13 @@ fun DownloadScreen(
                     // 支持多本漫画同时下载：每本一个进行中卡片
                     activeDownloads.forEach { progress ->
                         item(key = "active_${progress.albumId}") {
-                            DownloadingItem(progress = progress)
+                            val ctx = LocalContext.current
+                            DownloadingItem(
+                                progress = progress,
+                                onCancel = {
+                                    com.carya.jm.data.download.DownloadService.cancelDownload(ctx, progress.albumId)
+                                },
+                            )
                         }
                     }
 
@@ -201,7 +208,10 @@ fun DownloadScreen(
 }
 
 @Composable
-private fun DownloadingItem(progress: DownloadProgress) {
+private fun DownloadingItem(
+    progress: DownloadProgress,
+    onCancel: () -> Unit,
+) {
     Surface(
         shape = RoundedCornerShape(12.dp),
         color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.3f),
@@ -294,10 +304,14 @@ private fun DownloadingItem(progress: DownloadProgress) {
                 }
             }
 
-            CircularProgressIndicator(
-                modifier = Modifier.size(20.dp),
-                strokeWidth = 2.dp,
-            )
+            IconButton(onClick = onCancel) {
+                Icon(
+                    imageVector = Icons.Default.Close,
+                    contentDescription = "取消下载",
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.size(20.dp),
+                )
+            }
         }
     }
 }
