@@ -1,9 +1,9 @@
 package com.carya.jm.ui.auth
 
 import android.app.Application
-import android.content.Context
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.carya.jm.data.auth.SecureAuthStore
 import com.carya.jm.data.model.UserInfo
 import com.carya.jm.data.model.parseUserInfo
 import com.carya.jm.data.python.PythonService
@@ -26,24 +26,20 @@ data class AuthUiState(
 /**
  * Shared authentication ViewModel.
  *
- * Session persistence strategy (fastest to slowest):
+ * Session persistence strategy:
  *
  * 1. **In-process check** — if the Python client is still alive (same process),
  *    `login_status` returns instantly with no network I/O.
- * 2. **Cookie restore** — if saved cookies exist in SharedPreferences, create a
- *    client, inject the cookies, and verify with a lightweight API call. This
- *    avoids a full login POST and is near-instant when the session is alive.
- * 3. **Password re-login** — if cookies have expired, fall back to the saved
- *    username + password. This is the slowest path but only runs when necessary.
+ * 2. **Encrypted cookie restore** — if an encrypted session exists in
+ *    [SecureAuthStore], inject the cookies into a fresh client without storing
+ *    or replaying plaintext user passwords.
  *
- * Credentials and cookies are persisted in SharedPreferences so the user stays
- * logged in across app restarts without re-typing.
+ * If the session expires, the user signs in manually.
  */
 class AuthViewModel(application: Application) : AndroidViewModel(application) {
 
     private val python = PythonService()
-    private val prefs =
-        application.getSharedPreferences("auth", Context.MODE_PRIVATE)
+    private val authStore = SecureAuthStore(application)
 
     private val _state = MutableStateFlow(AuthUiState())
     val state: StateFlow<AuthUiState> = _state.asStateFlow()
@@ -70,12 +66,8 @@ class AuthViewModel(application: Application) : AndroidViewModel(application) {
                 }
                 if (result.optBoolean("ok", false)) {
                     val userInfo = parseUserInfo(result)
-                    // Persist credentials + session cookies for next launch.
-                    prefs.edit()
-                        .putString("username", username)
-                        .putString("password", password)
-                        .putString("session_json", result.toString())
-                        .apply()
+                    // 仅加密保存会话 cookies，绝不持久化明文密码
+                    authStore.saveSessionJson(result.toString())
                     _state.value = AuthUiState(
                         isLoggedIn = true,
                         userInfo = userInfo,
@@ -95,7 +87,7 @@ class AuthViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    /** Log out and clear saved credentials + cookies. */
+    /** Log out and clear saved encrypted session. */
     fun logout() {
         viewModelScope.launch {
             try {
@@ -103,7 +95,7 @@ class AuthViewModel(application: Application) : AndroidViewModel(application) {
             } catch (_: Exception) {
                 // Even if the Python call fails, reset the UI state.
             }
-            prefs.edit().clear().apply()
+            authStore.clear()
             _state.value = AuthUiState()
         }
     }
@@ -114,11 +106,9 @@ class AuthViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     /**
-     * Session restore flow — tries the fastest method first.
-     *
+     * Session restore flow:
      * 1. In-process Python session check (instant, no network).
-     * 2. Cookie restore from SharedPreferences (1 lightweight API call).
-     * 3. Password re-login (full login POST, only when cookies expired).
+     * 2. Encrypted session cookie restore from [SecureAuthStore].
      */
     private fun checkStatus() {
         viewModelScope.launch {
@@ -137,8 +127,8 @@ class AuthViewModel(application: Application) : AndroidViewModel(application) {
                 // Python might not be started yet; fall through.
             }
 
-            // Step 2: Try restoring saved cookies (avoids full login POST).
-            val savedSession = prefs.getString("session_json", null)
+            // Step 2: Restore saved encrypted session cookies.
+            val savedSession = authStore.loadSessionJson()
             if (!savedSession.isNullOrBlank()) {
                 try {
                     val sessionJson = JSONObject(savedSession)
@@ -153,47 +143,10 @@ class AuthViewModel(application: Application) : AndroidViewModel(application) {
                         )
                         return@launch
                     }
-                    // Cookies expired — fall through to password login.
+                    authStore.clear()
                 } catch (_: Exception) {
-                    // Malformed JSON or Python error — fall through.
+                    authStore.clear()
                 }
-            }
-
-            // Step 3: Fall back to password re-login with saved credentials.
-            val savedUser = prefs.getString("username", null)
-            val savedPass = prefs.getString("password", null)
-            if (!savedUser.isNullOrBlank() && !savedPass.isNullOrBlank()) {
-                autoLogin(savedUser, savedPass)
-            }
-        }
-    }
-
-    /** Silently re-login with saved credentials. Updates cookies on success. */
-    private fun autoLogin(username: String, password: String) {
-        _state.value = _state.value.copy(isLoading = true)
-        viewModelScope.launch {
-            try {
-                val result = withContext(Dispatchers.IO) {
-                    python.login(username, password)
-                }
-                if (result.optBoolean("ok", false)) {
-                    val userInfo = parseUserInfo(result)
-                    // Refresh saved cookies from the new login.
-                    prefs.edit()
-                        .putString("session_json", result.toString())
-                        .apply()
-                    _state.value = AuthUiState(
-                        isLoggedIn = true,
-                        userInfo = userInfo,
-                    )
-                } else {
-                    // Saved credentials no longer work -- discard everything.
-                    prefs.edit().clear().apply()
-                    _state.value = AuthUiState()
-                }
-            } catch (_: Exception) {
-                prefs.edit().clear().apply()
-                _state.value = AuthUiState()
             }
         }
     }

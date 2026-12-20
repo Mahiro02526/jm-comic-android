@@ -3,6 +3,7 @@ package com.carya.jm.ui.detail
 import android.app.Application
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.carya.jm.data.auth.SecureAuthStore
 import com.carya.jm.data.cache.CacheManager
 import com.carya.jm.data.download.DownloadManager
 import com.carya.jm.data.download.DownloadProgress
@@ -253,24 +254,24 @@ class ComicDetailViewModel(
 
     /**
      * 收藏 / 取消收藏（详情页心形按钮）。
-     * 乐观更新 UI → Python 切换 → 失败回滚；鉴权失败时静默重登录重试一次。
+     * 乐观更新 UI → Python 切换 → 失败回滚；鉴权失败时清理失效会话。
      * 成功后：本地收藏缓存即时增删，再后台拉最新收藏列表写缓存并校正状态。
      */
     fun toggleFavorite() {
         if (favoriteJob?.isActive == true) return
         val detail = _state.value.detail ?: return
         val target = !_isFavorited.value
-        favoriteJob = viewModelScope.launch { doToggleFavorite(detail, target, retriedAuth = false) }
+        favoriteJob = viewModelScope.launch { doToggleFavorite(detail, target) }
     }
 
     /**
-     * 收藏切换执行体：乐观更新 → Python 调用 → 鉴权失败时重登重试一次。
+     * 收藏切换执行体：乐观更新 → Python 调用 → 失败回滚。
      *
      * 使用 NonCancellable 确保即使用户退出详情页（viewModelScope 被取消），
      * toggle 调用和缓存写入也能完成——否则退出时协程被取消会导致
      * 收藏/取消收藏操作丢失。
      */
-    private suspend fun doToggleFavorite(detail: ComicDetail, target: Boolean, retriedAuth: Boolean) {
+    private suspend fun doToggleFavorite(detail: ComicDetail, target: Boolean) {
         _isFavorited.value = target // 乐观更新
         withContext(NonCancellable) {
             try {
@@ -279,11 +280,10 @@ class ComicDetailViewModel(
                     withContext(Dispatchers.IO) { updateFavoritesCache(detail, target) }
                 } else {
                     val err = result.optString("error", "")
-                    if (!retriedAuth && isAuthError(err)) {
-                        silentReloginAndRetryFavorite(detail, target)
-                    } else {
-                        _isFavorited.value = !target
+                    if (isAuthError(err)) {
+                        SecureAuthStore(getApplication()).clear()
                     }
+                    _isFavorited.value = !target
                 }
             } catch (_: Exception) {
                 _isFavorited.value = !target
@@ -300,34 +300,6 @@ class ComicDetailViewModel(
             err.contains("cookie", ignoreCase = true) ||
             err.contains("unauthorized", ignoreCase = true) ||
             err.contains("not logged", ignoreCase = true)
-
-    /** 鉴权失败时的静默重登录：用保存的凭据重新 login，成功后重试收藏切换。 */
-    private suspend fun silentReloginAndRetryFavorite(detail: ComicDetail, target: Boolean) {
-        val prefs = getApplication<android.app.Application>()
-            .getSharedPreferences("auth", android.content.Context.MODE_PRIVATE)
-        val savedUser = prefs.getString("username", null)
-        val savedPass = prefs.getString("password", null)
-        if (savedUser.isNullOrBlank() || savedPass.isNullOrBlank()) {
-            _isFavorited.value = !target
-            return
-        }
-        try {
-            val loginResult = withContext(Dispatchers.IO) { python.login(savedUser, savedPass) }
-            if (loginResult.optBoolean("ok", false)) {
-                prefs.edit().putString("session_json", loginResult.toString()).apply()
-                val retryResult = withContext(Dispatchers.IO) { python.toggleFavorite(albumId) }
-                if (retryResult.optBoolean("ok", false)) {
-                    withContext(Dispatchers.IO) { updateFavoritesCache(detail, target) }
-                } else {
-                    _isFavorited.value = !target
-                }
-            } else {
-                _isFavorited.value = !target
-            }
-        } catch (_: Exception) {
-            _isFavorited.value = !target
-        }
-    }
 
     /** 本地收藏缓存即时增删（收藏页秒开，不依赖网络）。 */
     private fun updateFavoritesCache(detail: ComicDetail, favorited: Boolean) {

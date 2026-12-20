@@ -5,10 +5,6 @@ plugins {
     alias(libs.plugins.chaquopy)
 }
 
-// Use a fresh build directory to avoid corrupted NTFS entries from previous builds.
-// Use layout.buildDirectory (Gradle 8.x API) instead of deprecated buildDir assignment.
-layout.buildDirectory.set(file("c:/Users/Yuan/AndroidStudioProjects/JM/app/build_v2"))
-
 android {
     namespace = "com.carya.jm"
     compileSdk = 35
@@ -34,12 +30,28 @@ android {
         // but APK size will be larger (uncompressed). We want smaller APK.
     }
 
+    val releaseStorePath = (project.findProperty("RELEASE_STORE_FILE") as String?)
+        ?: System.getenv("RELEASE_STORE_FILE")
+        ?: "../jm-release.jks"
+    val releaseStorePassword = (project.findProperty("RELEASE_STORE_PASSWORD") as String?)
+        ?: System.getenv("RELEASE_STORE_PASSWORD")
+    val releaseKeyAlias = (project.findProperty("RELEASE_KEY_ALIAS") as String?)
+        ?: System.getenv("RELEASE_KEY_ALIAS")
+    val releaseKeyPassword = (project.findProperty("RELEASE_KEY_PASSWORD") as String?)
+        ?: System.getenv("RELEASE_KEY_PASSWORD")
+    val hasReleaseSigning = file(releaseStorePath).exists() &&
+        !releaseStorePassword.isNullOrBlank() &&
+        !releaseKeyAlias.isNullOrBlank() &&
+        !releaseKeyPassword.isNullOrBlank()
+
     signingConfigs {
-        create("release") {
-            storeFile = file("../jm-release.jks")
-            storePassword = project.findProperty("RELEASE_STORE_PASSWORD") as String?
-            keyAlias = project.findProperty("RELEASE_KEY_ALIAS") as String?
-            keyPassword = project.findProperty("RELEASE_KEY_PASSWORD") as String?
+        if (hasReleaseSigning) {
+            create("release") {
+                storeFile = file(releaseStorePath)
+                storePassword = releaseStorePassword
+                keyAlias = releaseKeyAlias
+                keyPassword = releaseKeyPassword
+            }
         }
     }
 
@@ -57,7 +69,9 @@ android {
             isShrinkResources = true
             // Enable R8 full mode for more aggressive code removal
             isProfileable = false
-            signingConfig = signingConfigs.getByName("release")
+            if (hasReleaseSigning) {
+                signingConfig = signingConfigs.getByName("release")
+            }
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
@@ -125,7 +139,11 @@ android {
 chaquopy {
     defaultConfig {
         version = "3.13"
-        buildPython("C:/Users/Yuan/AppData/Local/Programs/Python/Python313/python.exe")
+        val customBuildPython = (project.findProperty("CHAQUOPY_BUILD_PYTHON") as String?)
+            ?: System.getenv("CHAQUOPY_BUILD_PYTHON")
+        if (!customBuildPython.isNullOrBlank()) {
+            buildPython(customBuildPython)
+        }
 
         pip {
             // Native wheels built locally for android_24_arm64_v8a.

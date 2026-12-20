@@ -113,8 +113,8 @@ private fun LoginForm(
     modifier: Modifier = Modifier,
 ) {
     var username by rememberSaveable { mutableStateOf("") }
-    var password by rememberSaveable { mutableStateOf("") }
-    var passwordVisible by rememberSaveable { mutableStateOf(false) }
+    var password by remember { mutableStateOf("") }
+    var passwordVisible by remember { mutableStateOf(false) }
 
     Column(
         modifier = modifier.padding(horizontal = 28.dp),

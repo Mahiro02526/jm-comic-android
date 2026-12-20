@@ -18,7 +18,7 @@ import java.util.concurrent.TimeUnit
 object UpdateChecker {
 
     private const val LATEST_RELEASE_URL =
-        "https://api.github.com/repos/1976764/jm-comic-android/releases/latest"
+        "https://api.github.com/repos/Mahiro02526/jm-comic-android/releases/latest"
 
     private val client: OkHttpClient = OkHttpClient.Builder()
         .connectTimeout(10, TimeUnit.SECONDS)

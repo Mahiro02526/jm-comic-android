@@ -6,10 +6,51 @@ which dispatches to an allow-listed handler.  Every handler returns a
 """
 
 import importlib.util
+import ipaddress
 import json
+import os
 import platform
+import re
 import threading
-import traceback
+
+
+_DOMAIN_RE = re.compile(
+    r"^(?=.{1,253}$)(?:[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\.)+[a-zA-Z]{2,63}$"
+)
+
+
+def _is_valid_public_domain(domain: str) -> bool:
+    """Allow only syntactically valid public DNS hostnames (no IPs or local hosts)."""
+    if not isinstance(domain, str):
+        return False
+    host = domain.strip().lower()
+    if not host or not _DOMAIN_RE.match(host):
+        return False
+    if host == "localhost" or host.endswith((".local", ".localhost", ".internal", ".lan")):
+        return False
+    try:
+        ipaddress.ip_address(host)
+        return False
+    except ValueError:
+        return True
+
+
+def _safe_path_component(value: str, name: str = "path") -> str:
+    """Ensure a single path segment contains no traversal or separators."""
+    s = str(value or "").strip()
+    if not s or s in (".", "..") or "/" in s or "\\" in s or "\x00" in s or ".." in s:
+        raise ValueError(f"Invalid {name}")
+    return s
+
+
+def _safe_join(base_dir: str, *parts: str) -> str:
+    """Join sanitized path components and assert the result remains within base_dir."""
+    base_real = os.path.realpath(base_dir)
+    safe_parts = [_safe_path_component(p) for p in parts]
+    target_real = os.path.realpath(os.path.join(base_real, *safe_parts))
+    if os.path.commonpath([base_real, target_real]) != base_real or target_real == base_real:
+        raise ValueError("Path escapes base directory")
+    return target_real
 
 
 # ---------------------------------------------------------------------------
@@ -216,7 +257,6 @@ def login(payload: dict) -> str:
         return json.dumps({
             "ok": False,
             "error": str(exc),
-            "traceback": traceback.format_exc(),
         })
 
 
@@ -339,7 +379,6 @@ def categories_filter(payload: dict) -> str:
         return json.dumps({
             "ok": False,
             "error": str(exc),
-            "traceback": traceback.format_exc(),
         })
 
 
@@ -385,7 +424,6 @@ def get_album_detail(payload: dict) -> str:
         return json.dumps({
             "ok": False,
             "error": str(exc),
-            "traceback": traceback.format_exc(),
         })
 
 
@@ -435,7 +473,6 @@ def get_album_comments(payload: dict) -> str:
         return json.dumps({
             "ok": False,
             "error": str(exc),
-            "traceback": traceback.format_exc(),
         })
 
 
@@ -490,7 +527,6 @@ def search(payload: dict) -> str:
         return json.dumps({
             "ok": False,
             "error": str(exc),
-            "traceback": traceback.format_exc(),
         })
 
 
@@ -614,19 +650,18 @@ def get_photo_info(payload: dict) -> str:
         return json.dumps({"ok": False, "error": "photo_id 和 cache_dir 不能为空"})
 
     try:
-        import os
         photo = _get_photo(photo_id)
 
-        raw_dir = os.path.join(cache_dir, "photos_raw", photo_id)
-        decoded_dir = os.path.join(cache_dir, "photos_decoded", photo_id)
+        raw_dir = _safe_join(cache_dir, "photos_raw", photo_id)
+        decoded_dir = _safe_join(cache_dir, "photos_decoded", photo_id)
 
         images = []
         for i in range(len(photo.page_arr)):
-            filename = photo.page_arr[i]
+            filename = _safe_path_component(photo.page_arr[i], "filename")
             num = _calc_scramble_num(photo, photo_id, filename)
 
             # Check if the descrambled (final) image already exists.
-            decoded_path = os.path.join(decoded_dir, filename)
+            decoded_path = _safe_join(decoded_dir, filename)
             cached = os.path.exists(decoded_path)
 
             images.append({
@@ -642,7 +677,7 @@ def get_photo_info(payload: dict) -> str:
         if images:
             first = images[0]
             first_filename = first["filename"]
-            first_raw_path = os.path.join(raw_dir, first_filename)
+            first_raw_path = _safe_join(raw_dir, first_filename)
 
             if not os.path.exists(first_raw_path):
                 os.makedirs(raw_dir, exist_ok=True)
@@ -673,7 +708,6 @@ def get_photo_info(payload: dict) -> str:
         return json.dumps({
             "ok": False,
             "error": str(exc),
-            "traceback": traceback.format_exc(),
         })
 
 
@@ -692,16 +726,15 @@ def download_image(payload: dict) -> str:
         return json.dumps({"ok": False, "error": "photo_id, cache_dir, index 不能为空"})
 
     try:
-        import os
         photo = _get_photo(photo_id)
 
         if index >= len(photo.page_arr):
             return json.dumps({"ok": False, "error": f"index {index} out of range ({len(photo.page_arr)})"})
 
-        filename = photo.page_arr[index]
-        save_dir = os.path.join(cache_dir, "photos_raw", photo_id)
+        filename = _safe_path_component(photo.page_arr[index], "filename")
+        save_dir = _safe_join(cache_dir, "photos_raw", photo_id)
         os.makedirs(save_dir, exist_ok=True)
-        save_path = os.path.join(save_dir, filename)
+        save_path = _safe_join(save_dir, filename)
 
         # Download raw bytes only if not already cached.
         if not os.path.exists(save_path):
@@ -731,7 +764,6 @@ def download_image(payload: dict) -> str:
         return json.dumps({
             "ok": False,
             "error": str(exc),
-            "traceback": traceback.format_exc(),
         })
 
 
@@ -754,11 +786,10 @@ def download_images_batch(payload: dict) -> str:
         return json.dumps({"ok": False, "error": "photo_id, cache_dir, indices 不能为空"})
 
     try:
-        import os
         from concurrent.futures import ThreadPoolExecutor
 
         photo = _get_photo(photo_id)
-        raw_dir = os.path.join(cache_dir, "photos_raw", photo_id)
+        raw_dir = _safe_join(cache_dir, "photos_raw", photo_id)
         os.makedirs(raw_dir, exist_ok=True)
 
         def download_one(index):
@@ -766,8 +797,8 @@ def download_images_batch(payload: dict) -> str:
                 if index >= len(photo.page_arr):
                     return {"ok": False, "index": index, "error": f"index {index} out of range"}
 
-                filename = photo.page_arr[index]
-                save_path = os.path.join(raw_dir, filename)
+                filename = _safe_path_component(photo.page_arr[index], "filename")
+                save_path = _safe_join(raw_dir, filename)
 
                 if not os.path.exists(save_path):
                     img_detail = photo.create_image_detail(index)
@@ -801,7 +832,6 @@ def download_images_batch(payload: dict) -> str:
         return json.dumps({
             "ok": False,
             "error": str(exc),
-            "traceback": traceback.format_exc(),
         })
 
 def download_chapter(payload: dict) -> str:
@@ -826,7 +856,6 @@ def download_chapter(payload: dict) -> str:
         return json.dumps({"ok": False, "error": "photo_id 和 output_dir 不能为空"})
 
     try:
-        import os
         from concurrent.futures import ThreadPoolExecutor
 
         photo = _get_photo(photo_id)
@@ -837,8 +866,8 @@ def download_chapter(payload: dict) -> str:
                 if index >= len(photo.page_arr):
                     return {"ok": False, "index": index, "error": f"index {index} out of range"}
 
-                filename = photo.page_arr[index]
-                save_path = os.path.join(output_dir, filename)
+                filename = _safe_path_component(photo.page_arr[index], "filename")
+                save_path = _safe_join(output_dir, filename)
 
                 if not os.path.exists(save_path):
                     img_detail = photo.create_image_detail(index)
@@ -879,7 +908,6 @@ def download_chapter(payload: dict) -> str:
         return json.dumps({
             "ok": False,
             "error": str(exc),
-            "traceback": traceback.format_exc(),
         })
 
 
@@ -909,7 +937,6 @@ def favorite_folder(payload: dict) -> str:
         for aid, info in result.content:
             items.append(_serialize_content_item(aid, info))
 
-        print(f"[favorite_folder] page={page}, total={result.total}, items={len(items)}")
         return json.dumps({
             "ok": True,
             "items": items,
@@ -917,11 +944,9 @@ def favorite_folder(payload: dict) -> str:
             "page": page,
         })
     except Exception as exc:
-        print(f"[favorite_folder] error: {exc}")
         return json.dumps({
             "ok": False,
             "error": str(exc),
-            "traceback": traceback.format_exc(),
         })
 
 
@@ -1140,7 +1165,7 @@ def download_album_api(payload: dict) -> str:
         state["status"] = "error"
         state["error"] = str(exc)
         write_progress()
-        return json.dumps({"ok": False, "error": str(exc), "traceback": traceback.format_exc()})
+        return json.dumps({"ok": False, "error": str(exc)})
 
 
 # ---------------------------------------------------------------------------
@@ -1174,9 +1199,12 @@ def test_domains(payload: dict) -> str:
         probes  (int, default 3)         -- probes per domain
         timeout (float, default 3.0)     -- per-probe connect timeout (s)
     """
-    domains = payload.get("domains") or []
-    if not isinstance(domains, list) or not domains:
+    raw_domains = payload.get("domains") or []
+    if not isinstance(raw_domains, list) or not raw_domains:
         return json.dumps({"ok": False, "error": "domains 不能为空"})
+    domains = [d.strip() for d in raw_domains if _is_valid_public_domain(d)]
+    if not domains:
+        return json.dumps({"ok": False, "error": "没有合法的域名"})
     try:
         probes = max(1, int(payload.get("probes", 3)))
         timeout = max(0.5, float(payload.get("timeout", 3.0)))
@@ -1226,8 +1254,8 @@ def set_domain(payload: dict) -> str:
         domain (str, required) -- e.g. "www.cdnutc.me"
     """
     domain = str(payload.get("domain", "")).strip()
-    if not domain:
-        return json.dumps({"ok": False, "error": "domain 不能为空"})
+    if not _is_valid_public_domain(domain):
+        return json.dumps({"ok": False, "error": "domain 格式不合法"})
 
     global _best_domain
     _best_domain = domain
@@ -1268,12 +1296,10 @@ def toggle_favorite(payload: dict) -> str:
                 resp = client.req_api('/favorite', params={'aid': album_id})
                 if hasattr(client, 'require_resp_status_ok'):
                     client.require_resp_status_ok(resp)
-                print(f"[toggle_favorite] method1 req_api GET params: success")
                 return json.dumps({"ok": True})
             except Exception as exc1:
                 err1 = str(exc1)
                 errors.append(f"req_api GET params: {err1}")
-                print(f"[toggle_favorite] method1 req_api GET params failed: {err1}")
                 if any(kw in err1 for kw in ["登入", "登錄", "登录", "login", "401", "cookie", "unauthorized"]):
                     return json.dumps({"ok": False, "error": err1})
 
@@ -1283,12 +1309,10 @@ def toggle_favorite(payload: dict) -> str:
                 resp = client.req_api('/favorite', get=False, data={'aid': album_id})
                 if hasattr(client, 'require_resp_status_ok'):
                     client.require_resp_status_ok(resp)
-                print(f"[toggle_favorite] method2 req_api POST: success")
                 return json.dumps({"ok": True})
             except Exception as exc2:
                 err2 = str(exc2)
                 errors.append(f"req_api POST: {err2}")
-                print(f"[toggle_favorite] method2 req_api POST failed: {err2}")
                 if any(kw in err2 for kw in ["登入", "登錄", "登录", "login", "401", "cookie", "unauthorized"]):
                     return json.dumps({"ok": False, "error": err2})
 
@@ -1307,26 +1331,21 @@ def toggle_favorite(payload: dict) -> str:
                 res = None
 
             if isinstance(res, dict) and res.get('status') == 1:
-                print(f"[toggle_favorite] method3 html endpoint: success")
                 return json.dumps({"ok": True})
             elif isinstance(res, dict):
                 msg = res.get('msg', '')
                 # "此圖片已經在您最喜愛的清單！" 視为成功
                 if '已經在' in msg or '已经在' in msg or '最喜愛' in msg:
-                    print(f"[toggle_favorite] method3 html endpoint: already favorited")
                     return json.dumps({"ok": True, "already": True})
                 errors.append(f"html endpoint: {msg or resp.status_code}")
-                print(f"[toggle_favorite] method3 html endpoint failed: {msg or resp.status_code}")
             else:
                 errors.append(f"html endpoint: status={resp.status_code}")
-                print(f"[toggle_favorite] method3 html endpoint failed: status={resp.status_code}")
         except Exception as exc3:
             errors.append(f"html endpoint: {exc3}")
-            print(f"[toggle_favorite] method3 html endpoint exception: {exc3}")
 
         return json.dumps({"ok": False, "error": " | ".join(errors)})
     except Exception as exc:
-        return json.dumps({"ok": False, "error": str(exc), "traceback": traceback.format_exc()})
+        return json.dumps({"ok": False, "error": str(exc)})
 
 
 # ---------------------------------------------------------------------------
@@ -1383,5 +1402,4 @@ def invoke(operation: str, payload_json: str = "{}") -> str:
             "ok": False,
             "error": "unexpected",
             "message": str(exc),
-            "traceback": traceback.format_exc(),
         })

@@ -200,9 +200,12 @@ class DownloadService : Service() {
         val offlineDir = DownloadManager.get().getOfflineDir(albumId)
         offlineDir.mkdirs()
 
+        val safeAlbumId = albumId.trim().replace(Regex("[^A-Za-z0-9_-]"), "_")
+            .ifEmpty { throw IllegalArgumentException("Invalid albumId") }
+
         // Per-album sidecar files written by the Python side.
-        val progressFile = File(cacheDir, "download_progress_$albumId.json")
-        val descrambleFile = File(cacheDir, "download_descramble_$albumId.json")
+        val progressFile = File(cacheDir, "download_progress_$safeAlbumId.json")
+        val descrambleFile = File(cacheDir, "download_descramble_$safeAlbumId.json")
         progressFile.delete()
         descrambleFile.delete()
 
@@ -462,9 +465,16 @@ class DownloadService : Service() {
         processedPaths: MutableSet<String>,
     ): List<DescrambleWork> {
         val work = ArrayList<DescrambleWork>()
+        val offlineCanonical = offlineDir.canonicalFile
+        val offlinePrefix = offlineCanonical.path.let {
+            if (it.endsWith(File.separator)) it else it + File.separator
+        }
         for ((photoId, chapter) in map) {
+            if (photoId.contains("..") || photoId.contains('/') || photoId.contains('\\')) continue
             for (f in chapter.files) {
-                val file = File(offlineDir, "$photoId/${f.filename}")
+                if (f.filename.contains("..") || f.filename.contains('/') || f.filename.contains('\\')) continue
+                val file = File(File(offlineCanonical, photoId), f.filename).canonicalFile
+                if (!file.path.startsWith(offlinePrefix)) continue
                 if (!file.exists()) continue
                 if (!processedPaths.add(file.absolutePath)) continue
                 work.add(DescrambleWork(file, f.num))
@@ -518,9 +528,17 @@ class DownloadService : Service() {
             )
         }
 
+    private fun sanitizeZipTitle(title: String): String {
+        val cleaned = title
+            .replace(Regex("[\\\\/:*?\"<>|]"), "_")
+            .replace("..", "_")
+            .trim('.', ' ')
+        return cleaned.ifEmpty { "comic" }
+    }
+
     private fun createZip(sourceDir: File, title: String): File {
         val downloadsDir = File(filesDir, "downloads").also { it.mkdirs() }
-        val safeTitle = title.replace(Regex("[\\\\/:*?\"<>|]"), "_")
+        val safeTitle = sanitizeZipTitle(title)
         val zipFile = File(downloadsDir, "${safeTitle}.zip")
 
         ZipOutputStream(zipFile.outputStream().buffered()).use { zos ->
@@ -537,7 +555,7 @@ class DownloadService : Service() {
     }
 
     private fun saveZipToDownloads(zipFile: File, title: String) {
-        val safeTitle = title.replace(Regex("[\\\\/:*?\"<>|]"), "_")
+        val safeTitle = sanitizeZipTitle(title)
         val values = ContentValues().apply {
             put(MediaStore.MediaColumns.DISPLAY_NAME, "${safeTitle}.zip")
             put(MediaStore.MediaColumns.MIME_TYPE, "application/zip")

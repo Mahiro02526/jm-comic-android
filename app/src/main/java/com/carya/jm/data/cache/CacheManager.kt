@@ -35,8 +35,27 @@ class CacheManager private constructor(private val cacheDir: File) {
 
     // ---- Home comics ----
 
+    private fun safeSegment(raw: String): String {
+        val cleaned = raw.trim().replace(Regex("[^A-Za-z0-9._-]"), "_")
+        require(cleaned.isNotEmpty() && cleaned != "." && cleaned != ".." && !cleaned.contains("..")) {
+            "Invalid cache path segment"
+        }
+        return cleaned
+    }
+
+    private fun safeChild(baseDir: File, fileName: String): File {
+        val baseCanonical = baseDir.canonicalFile
+        val target = File(baseCanonical, fileName).canonicalFile
+        val basePath = baseCanonical.path.let { if (it.endsWith(File.separator)) it else it + File.separator }
+        require(target.path.startsWith(basePath)) { "Path escapes cache directory" }
+        return target
+    }
+
     fun cacheHomeComics(items: List<ComicItem>, time: String, category: String, orderBy: String) {
-        val file = File(cacheDir, "home_${time}_${category}_${orderBy}.json")
+        val file = safeChild(
+            cacheDir,
+            "home_${safeSegment(time)}_${safeSegment(category)}_${safeSegment(orderBy)}.json",
+        )
         val arr = JSONArray()
         items.forEach { it.toJson().let(arr::put) }
         JSONObject().apply {
@@ -46,7 +65,14 @@ class CacheManager private constructor(private val cacheDir: File) {
     }
 
     fun getCachedHomeComics(time: String, category: String, orderBy: String): List<ComicItem>? {
-        val file = File(cacheDir, "home_${time}_${category}_${orderBy}.json")
+        val file = try {
+            safeChild(
+                cacheDir,
+                "home_${safeSegment(time)}_${safeSegment(category)}_${safeSegment(orderBy)}.json",
+            )
+        } catch (_: Exception) {
+            return null
+        }
         if (!file.exists()) return null
         return readItemList(file)
     }
@@ -149,7 +175,7 @@ class CacheManager private constructor(private val cacheDir: File) {
     // ---- Album detail ----
 
     fun cacheAlbumDetail(detail: ComicDetail) {
-        val file = File(albumsDir, "${detail.id}.json")
+        val file = safeChild(albumsDir, "${safeSegment(detail.id)}.json")
         val episodes = JSONArray()
         detail.episodes.forEach { ep ->
             episodes.put(JSONObject().apply {
@@ -176,7 +202,11 @@ class CacheManager private constructor(private val cacheDir: File) {
     }
 
     fun getCachedAlbumDetail(albumId: String): ComicDetail? {
-        val file = File(albumsDir, "$albumId.json")
+        val file = try {
+            safeChild(albumsDir, "${safeSegment(albumId)}.json")
+        } catch (_: Exception) {
+            return null
+        }
         if (!file.exists()) return null
         return try {
             val json = JSONObject(file.readText())
@@ -217,11 +247,15 @@ class CacheManager private constructor(private val cacheDir: File) {
     // ---- Photo info (chapter page metadata) ----
 
     fun cachePhotoInfo(photoId: String, jsonString: String) {
-        File(photosDir, "$photoId.json").writeText(jsonString)
+        safeChild(photosDir, "${safeSegment(photoId)}.json").writeText(jsonString)
     }
 
     fun getCachedPhotoInfo(photoId: String): String? {
-        val file = File(photosDir, "$photoId.json")
+        val file = try {
+            safeChild(photosDir, "${safeSegment(photoId)}.json")
+        } catch (_: Exception) {
+            return null
+        }
         return if (file.exists()) file.readText() else null
     }
 

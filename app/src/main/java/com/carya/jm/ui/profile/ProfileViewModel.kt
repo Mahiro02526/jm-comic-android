@@ -1,9 +1,9 @@
 package com.carya.jm.ui.profile
 
 import android.app.Application
-import android.content.Context
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.carya.jm.data.auth.SecureAuthStore
 import com.carya.jm.data.cache.CacheManager
 import com.carya.jm.data.model.ComicItem
 import com.carya.jm.data.model.parseComicItems
@@ -25,8 +25,7 @@ data class ProfileUiState(
 class ProfileViewModel(application: Application) : AndroidViewModel(application) {
 
     private val python = PythonService()
-    private val prefs =
-        application.getSharedPreferences("auth", Context.MODE_PRIVATE)
+    private val authStore = SecureAuthStore(application)
 
     private val _state = MutableStateFlow(ProfileUiState())
     val state: StateFlow<ProfileUiState> = _state.asStateFlow()
@@ -100,7 +99,7 @@ class ProfileViewModel(application: Application) : AndroidViewModel(application)
                     CacheManager.get().cacheFavorites(items)
                     _state.value = ProfileUiState(favorites = items)
                 } else {
-                    silentReloginAndRetry()
+                    handleSessionExpired(result.optString("error", "登录状态已失效，请重新登录"))
                 }
             } catch (e: Exception) {
                 _state.value = _state.value.copy(
@@ -141,7 +140,7 @@ class ProfileViewModel(application: Application) : AndroidViewModel(application)
                         favoritesFromCache = false,
                     )
                 } else {
-                    silentReloginAndRetry()
+                    handleSessionExpired(null)
                 }
             } catch (_: Exception) {
                 _state.value = _state.value.copy(isFavoritesLoading = false)
@@ -149,48 +148,12 @@ class ProfileViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
-    /**
-     * Cookie 过期时静默重新登录并重试收藏加载。
-     * 使用 SharedPreferences 中保存的凭据，无 UI 提示。
-     */
-    private fun silentReloginAndRetry() {
-        val savedUser = prefs.getString("username", null)
-        val savedPass = prefs.getString("password", null)
-        if (savedUser.isNullOrBlank() || savedPass.isNullOrBlank()) {
-            _state.value = _state.value.copy(isFavoritesLoading = false)
-            return
-        }
-        viewModelScope.launch {
-            try {
-                val loginResult = withContext(Dispatchers.IO) {
-                    python.login(savedUser, savedPass)
-                }
-                if (loginResult.optBoolean("ok", false)) {
-                    prefs.edit()
-                        .putString("session_json", loginResult.toString())
-                        .apply()
-
-                    val retryResult = withContext(Dispatchers.IO) {
-                        python.favoriteFolder(page = 1)
-                    }
-                    if (retryResult.optBoolean("ok", false)) {
-                        val items = parseComicItems(retryResult)
-                        CacheManager.get().cacheFavorites(items)
-                        _state.value = _state.value.copy(
-                            favorites = items,
-                            isFavoritesLoading = false,
-                            favoritesError = null,
-                            favoritesFromCache = false,
-                        )
-                    } else {
-                        _state.value = _state.value.copy(isFavoritesLoading = false)
-                    }
-                } else {
-                    _state.value = _state.value.copy(isFavoritesLoading = false)
-                }
-            } catch (_: Exception) {
-                _state.value = _state.value.copy(isFavoritesLoading = false)
-            }
-        }
+    /** 会话过期时清理失效的加密会话，不存储或重放明文密码。 */
+    private fun handleSessionExpired(errorMessage: String?) {
+        authStore.clear()
+        _state.value = _state.value.copy(
+            isFavoritesLoading = false,
+            favoritesError = errorMessage,
+        )
     }
 }

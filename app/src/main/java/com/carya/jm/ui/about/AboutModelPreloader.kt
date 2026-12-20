@@ -14,6 +14,7 @@ import android.webkit.WebViewClient
 import android.widget.FrameLayout
 import androidx.webkit.WebViewAssetLoader
 import android.os.Build
+import java.io.ByteArrayInputStream
 /**
  * 关于页 3D 模型（WebView + model-viewer.js）预加载器。
  *
@@ -194,22 +195,19 @@ object AboutModelPreloader {
                 View.OVER_SCROLL_NEVER
 
             settings.apply {
-
                 javaScriptEnabled = true
-
-                domStorageEnabled = true
-
-                databaseEnabled = true
-
-                allowFileAccess = true
-
-                allowContentAccess = true
-
-                javaScriptCanOpenWindowsAutomatically = true
-
-                mediaPlaybackRequiresUserGesture = false
-
-                cacheMode = WebSettings.LOAD_DEFAULT
+                domStorageEnabled = false
+                databaseEnabled = false
+                allowFileAccess = false
+                allowContentAccess = false
+                @Suppress("DEPRECATION")
+                allowFileAccessFromFileURLs = false
+                @Suppress("DEPRECATION")
+                allowUniversalAccessFromFileURLs = false
+                setGeolocationEnabled(false)
+                javaScriptCanOpenWindowsAutomatically = false
+                mediaPlaybackRequiresUserGesture = true
+                cacheMode = WebSettings.LOAD_NO_CACHE
 
                 // 不让 WebView 自动缩放页面
                 loadWithOverviewMode = false
@@ -221,12 +219,31 @@ object AboutModelPreloader {
                 override fun shouldInterceptRequest(
                     view: WebView,
                     request: WebResourceRequest
-                ): WebResourceResponse? {
+                ): WebResourceResponse {
+                    val uri = request.url
+                    // 仅允许加载本地打包的 appassets 资源，拦截一切外部网络请求
+                    if (uri.scheme == "https" &&
+                        uri.host == "appassets.androidplatform.net" &&
+                        uri.path?.startsWith("/assets/") == true
+                    ) {
+                        assetLoader.shouldInterceptRequest(uri)?.let { return it }
+                    }
+                    return WebResourceResponse(
+                        "text/plain",
+                        "utf-8",
+                        403,
+                        "Forbidden",
+                        emptyMap(),
+                        ByteArrayInputStream(ByteArray(0)),
+                    )
+                }
 
-                    return assetLoader
-                        .shouldInterceptRequest(
-                            request.url
-                        )
+                override fun shouldOverrideUrlLoading(
+                    view: WebView,
+                    request: WebResourceRequest
+                ): Boolean {
+                    // 禁止 WebView 跳转到任何外部页面
+                    return true
                 }
             }
 

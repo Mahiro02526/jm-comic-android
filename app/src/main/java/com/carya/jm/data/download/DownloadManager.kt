@@ -51,12 +51,36 @@ class DownloadManager private constructor(private val context: Context) {
             instance ?: throw IllegalStateException("DownloadManager not initialized")
     }
 
+    private fun sanitizeId(raw: String): String {
+        val cleaned = raw.trim().replace(Regex("[^A-Za-z0-9_-]"), "_")
+        require(cleaned.isNotEmpty() && cleaned != "." && cleaned != "..") { "Invalid id" }
+        return cleaned
+    }
+
+    private fun sanitizeFileName(raw: String): String {
+        val cleaned = raw
+            .replace(Regex("[\\\\/:*?\"<>|]"), "_")
+            .replace("..", "_")
+            .trim('.', ' ')
+        return cleaned.ifEmpty { "comic" }
+    }
+
+    private fun safeChild(baseDir: File, childName: String): File {
+        val baseCanonical = baseDir.canonicalFile
+        val target = File(baseCanonical, childName).canonicalFile
+        val basePath = baseCanonical.path.let { if (it.endsWith(File.separator)) it else it + File.separator }
+        require(target.path.startsWith(basePath)) { "Path escapes base directory" }
+        return target
+    }
+
     /** 离线阅读图片目录: filesDir/offline_comics/{albumId}/{photoId}/ *.webp */
-    fun getOfflineDir(albumId: String): File =
-        File(context.filesDir, "offline_comics/$albumId").also { it.mkdirs() }
+    fun getOfflineDir(albumId: String): File {
+        val root = File(context.filesDir, "offline_comics").also { it.mkdirs() }
+        return safeChild(root, sanitizeId(albumId)).also { it.mkdirs() }
+    }
 
     fun getOfflineChapterDir(albumId: String, photoId: String): File =
-        File(getOfflineDir(albumId), photoId).also { it.mkdirs() }
+        safeChild(getOfflineDir(albumId), sanitizeId(photoId)).also { it.mkdirs() }
 
     fun getDownloads(): List<DownloadedComic> {
         if (!metadataFile.exists()) return emptyList()
@@ -111,8 +135,8 @@ class DownloadManager private constructor(private val context: Context) {
 
         // 2. Delete internal ZIP copy (filesDir/downloads/{title}.zip)
         if (comic != null) {
-            val safeTitle = comic.title.replace(Regex("[\\\\/:*?\"<>|]"), "_")
-            val zipFile = File(context.filesDir, "downloads/${safeTitle}.zip")
+            val downloadsDir = File(context.filesDir, "downloads")
+            val zipFile = safeChild(downloadsDir, "${sanitizeFileName(comic.title)}.zip")
             zipFile.delete()
         }
 
@@ -131,9 +155,9 @@ class DownloadManager private constructor(private val context: Context) {
         albumIds.forEach { getOfflineDir(it).deleteRecursively() }
 
         // Delete ZIP files for each removed comic
+        val downloadsDir = File(context.filesDir, "downloads")
         for (comic in toRemove) {
-            val safeTitle = comic.title.replace(Regex("[\\\\/:*?\"<>|]"), "_")
-            val zipFile = File(context.filesDir, "downloads/${safeTitle}.zip")
+            val zipFile = safeChild(downloadsDir, "${sanitizeFileName(comic.title)}.zip")
             zipFile.delete()
             deleteZipFromMediaStore(comic.title)
         }
@@ -144,7 +168,7 @@ class DownloadManager private constructor(private val context: Context) {
      * Queries MediaStore for entries matching the comic title and deletes them.
      */
     private fun deleteZipFromMediaStore(title: String) {
-        val safeTitle = title.replace(Regex("[\\\\/:*?\"<>|]"), "_")
+        val safeTitle = sanitizeFileName(title)
         val displayName = "${safeTitle}.zip"
 
         try {

@@ -1,9 +1,9 @@
 package com.carya.jm.ui.login
 
 import android.app.Application
-import android.content.Context
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.carya.jm.data.auth.SecureAuthStore
 import com.carya.jm.data.python.PythonService
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -11,6 +11,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import org.json.JSONObject
 
 /** Top-level UI state for the login flow. */
 sealed interface LoginUiState {
@@ -30,25 +31,17 @@ sealed interface LoginUiState {
 
 /**
  * Manages login state and mediates between the Compose UI and [PythonService].
- *
- * All Python calls run on [Dispatchers.IO] via [viewModelScope].
- *
- * Credentials are persisted in SharedPreferences so the user stays logged in
- * across app restarts.  On startup the ViewModel checks for an active Python
- * session first; if none exists but saved credentials are found, an automatic
- * re-login is attempted.
+ * Only encrypted session cookies are stored (never plaintext passwords).
  */
 class LoginViewModel(application: Application) : AndroidViewModel(application) {
 
     private val python = PythonService()
-    private val prefs =
-        application.getSharedPreferences("auth", Context.MODE_PRIVATE)
+    private val authStore = SecureAuthStore(application)
 
     private val _uiState = MutableStateFlow<LoginUiState>(LoginUiState.Idle)
     val uiState: StateFlow<LoginUiState> = _uiState.asStateFlow()
 
     init {
-        // On startup, check whether a session is already active.
         checkStatus()
     }
 
@@ -66,11 +59,7 @@ class LoginViewModel(application: Application) : AndroidViewModel(application) {
                     python.login(username, password)
                 }
                 if (result.optBoolean("ok", false)) {
-                    // Persist credentials for auto-login on next app launch.
-                    prefs.edit()
-                        .putString("username", username)
-                        .putString("password", password)
-                        .apply()
+                    authStore.saveSessionJson(result.toString())
                     _uiState.value = LoginUiState.Success(
                         result.optString("username", username)
                     )
@@ -93,10 +82,8 @@ class LoginViewModel(application: Application) : AndroidViewModel(application) {
             try {
                 withContext(Dispatchers.IO) { python.logout() }
             } catch (_: Exception) {
-                // Even if the Python call fails, reset the UI state.
             }
-            // Clear saved credentials so auto-login won't re-trigger.
-            prefs.edit().clear().apply()
+            authStore.clear()
             _uiState.value = LoginUiState.Idle
         }
     }
@@ -106,11 +93,6 @@ class LoginViewModel(application: Application) : AndroidViewModel(application) {
         _uiState.value = LoginUiState.Idle
     }
 
-    /**
-     * Check the Python layer for an active session.  If no session is active
-     * but credentials were saved from a previous login, attempt an automatic
-     * re-login so the user doesn't have to type their credentials again.
-     */
     private fun checkStatus() {
         viewModelScope.launch {
             try {
@@ -122,38 +104,24 @@ class LoginViewModel(application: Application) : AndroidViewModel(application) {
                     return@launch
                 }
             } catch (_: Exception) {
-                // Python might not be started yet; fall through to auto-login.
             }
 
-            // No active session — try restoring from saved credentials.
-            val savedUser = prefs.getString("username", null)
-            val savedPass = prefs.getString("password", null)
-            if (!savedUser.isNullOrBlank() && !savedPass.isNullOrBlank()) {
-                autoLogin(savedUser, savedPass)
-            }
-        }
-    }
-
-    /** Silently re-login with saved credentials.  Clears them on failure. */
-    private fun autoLogin(username: String, password: String) {
-        _uiState.value = LoginUiState.Loading
-        viewModelScope.launch {
-            try {
-                val result = withContext(Dispatchers.IO) {
-                    python.login(username, password)
+            val savedSession = authStore.loadSessionJson()
+            if (!savedSession.isNullOrBlank()) {
+                try {
+                    val result = withContext(Dispatchers.IO) {
+                        python.restoreSession(JSONObject(savedSession))
+                    }
+                    if (result.optBoolean("ok", false)) {
+                        _uiState.value = LoginUiState.Success(
+                            result.optString("username", "")
+                        )
+                        return@launch
+                    }
+                    authStore.clear()
+                } catch (_: Exception) {
+                    authStore.clear()
                 }
-                if (result.optBoolean("ok", false)) {
-                    _uiState.value = LoginUiState.Success(
-                        result.optString("username", username)
-                    )
-                } else {
-                    // Saved credentials no longer work — discard them.
-                    prefs.edit().clear().apply()
-                    _uiState.value = LoginUiState.Idle
-                }
-            } catch (_: Exception) {
-                prefs.edit().clear().apply()
-                _uiState.value = LoginUiState.Idle
             }
         }
     }

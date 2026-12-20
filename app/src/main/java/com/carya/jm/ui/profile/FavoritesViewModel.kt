@@ -1,17 +1,16 @@
 package com.carya.jm.ui.profile
 
 import android.app.Application
-import android.content.Context
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
+import com.carya.jm.data.auth.SecureAuthStore
 import com.carya.jm.data.cache.CacheManager
 import com.carya.jm.data.model.ComicItem
 import com.carya.jm.data.model.parseComicItems
 import com.carya.jm.data.python.PythonService
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -32,21 +31,18 @@ data class FavoritesUiState(
 /**
  * 更多收藏页 ViewModel。
  *
- * 与 ProfileViewModel 一致：收藏列表需要登录鉴权。若 jmcomic 返回
- * "请先登入会员" 等鉴权错误（保存的 cookies 已失效），会自动用
- * SharedPreferences 里保存的凭据**静默重登录**一次并重试请求。
+ * 收藏列表需要登录鉴权。若保存的会话 cookies 已失效，清理过期会话并提示用户重新登录
+ * （不在本地持久化明文密码）。
  */
 class FavoritesViewModel(
     application: Application,
 ) : AndroidViewModel(application) {
 
     private val python = PythonService()
-    private val prefs = application.getSharedPreferences("auth", Context.MODE_PRIVATE)
+    private val authStore = SecureAuthStore(application)
 
     private val _state = MutableStateFlow(FavoritesUiState(isLoading = true, hasMore = true))
     val state: StateFlow<FavoritesUiState> = _state.asStateFlow()
-
-    private var retryJob: Job? = null
 
     init {
         loadFavorites()
@@ -58,7 +54,7 @@ class FavoritesViewModel(
         viewModelScope.launch { requestPage(1, reset = true) }
     }
 
-    private suspend fun requestPage(page: Int, reset: Boolean, retriedAuth: Boolean = false) {
+    private suspend fun requestPage(page: Int, reset: Boolean) {
         try {
             val result = withContext(Dispatchers.IO) {
                 python.favoriteFolder(page = page)
@@ -93,13 +89,14 @@ class FavoritesViewModel(
                 }
             } else {
                 val err = result.optString("error", "加载收藏失败")
-                // 鉴权失败（保存的 cookies 失效）→ 静默重登录后重试
-                if (!retriedAuth && isAuthError(err)) {
-                    silentReloginAndRetryThenRun {
-                        requestPage(page, reset, retriedAuth = true)
-                    }
-                } else if (reset) {
-                    _state.value = _state.value.copy(isLoading = false, error = err)
+                if (isAuthError(err)) {
+                    authStore.clear()
+                }
+                if (reset) {
+                    _state.value = _state.value.copy(
+                        isLoading = false,
+                        error = if (isAuthError(err)) "登录状态已过期，请重新登录" else err,
+                    )
                 } else {
                     _state.value = _state.value.copy(isLoadingMore = false, hasMore = false)
                 }
@@ -131,34 +128,8 @@ class FavoritesViewModel(
         err.contains("请先登入") ||
             err.contains("登录") ||
             err.contains("401") ||
-            err.contains("login") ||
-            err.contains("cookie")
-
-    /** 鉴权失败时的静默重登录：用保存的凭据重新 login，成功后重试 [block]。 */
-    private fun silentReloginAndRetryThenRun(block: suspend () -> Unit) {
-        if (retryJob?.isActive == true) return
-        val savedUser = prefs.getString("username", null)
-        val savedPass = prefs.getString("password", null)
-        if (savedUser.isNullOrBlank() || savedPass.isNullOrBlank()) return
-
-        retryJob = viewModelScope.launch {
-            try {
-                val loginResult = withContext(Dispatchers.IO) {
-                    python.login(savedUser, savedPass)
-                }
-                if (loginResult.optBoolean("ok", false)) {
-                    prefs.edit().putString("session_json", loginResult.toString()).apply()
-                    block()
-                } else if (_state.value.isLoading) {
-                    _state.value = _state.value.copy(
-                        isLoading = false,
-                        error = loginResult.optString("error", "自动重登失败"),
-                    )
-                }
-            } catch (_: Exception) {
-            }
-        }
-    }
+            err.contains("login", ignoreCase = true) ||
+            err.contains("cookie", ignoreCase = true)
 
     companion object {
         fun factory(application: Application): ViewModelProvider.Factory =

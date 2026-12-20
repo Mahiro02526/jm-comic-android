@@ -5,12 +5,14 @@ import java.time.OffsetDateTime
 import java.time.format.DateTimeFormatter
 
 /**
- * GitHub Release 信息（已从中选好要下载的 APK 资产）。
+ * GitHub Release 信息。
  *
  * 数据来源：`GET /repos/1976764/jm-comic-android/releases/latest`。
+ * 出于安全考虑，应用内仅展示版本信息并引导用户前往官方 GitHub Release 页面，
+ * 不在应用内下载或安装 APK。
  */
 data class ReleaseInfo(
-    /** 原始 tag，例如 "1.4" / "v1.4" / "Main"（展示给用户时保留原始名称） */
+    /** 原始 tag，例如 "1.4" / "v1.4"（展示给用户时保留原始名称） */
     val tagName: String,
     /** 归一化后的版本号（v1.4 → 1.4），用于版本比较 */
     val version: String,
@@ -20,12 +22,16 @@ data class ReleaseInfo(
     val notes: String,
     /** 发布时间（格式化为 yyyy-MM-dd）；解析失败为 null */
     val publishedAt: String?,
-    /** 选中的 APK 下载地址；Release 没有 APK 资产时为 null */
-    val apkUrl: String?,
-    /** APK 文件大小（字节）；未知为 -1 */
-    val apkSize: Long,
+    /** 校验后的官方 GitHub Release 页面地址 */
+    val releasePageUrl: String,
 ) {
     companion object {
+
+        const val DEFAULT_RELEASES_URL =
+            "https://github.com/Mahiro02526/jm-comic-android/releases"
+
+        private const val ALLOWED_PREFIX =
+            "https://github.com/Mahiro02526/jm-comic-android/"
 
         /** 从 GitHub Releases API 的 release JSON 解析（结构异常时抛出异常，由调用方兜底）。 */
         fun fromJson(json: JSONObject): ReleaseInfo {
@@ -42,50 +48,21 @@ data class ReleaseInfo(
                 null
             }
 
+            val rawHtmlUrl = json.optString("html_url", "").trim()
+            val safeUrl = if (rawHtmlUrl.startsWith(ALLOWED_PREFIX)) {
+                rawHtmlUrl
+            } else {
+                DEFAULT_RELEASES_URL
+            }
+
             return ReleaseInfo(
                 tagName = tagName,
                 version = VersionUtils.normalize(tagName),
                 title = json.optString("name", "").ifBlank { tagName },
                 notes = json.optString("body", "").trim(),
                 publishedAt = publishedAt,
-                apkUrl = selectApkAsset(json),
-                apkSize = selectApkAssetSize(json),
+                releasePageUrl = safeUrl,
             )
-        }
-
-        /** 选择适合当前设备的 APK 资产下载地址；没有 APK 时返回 null。 */
-        private fun selectApkAsset(json: JSONObject): String? {
-            val apks = apkAssets(json)
-            val selected = selectApkAssetJson(apks) ?: return null
-            return selected.optString("browser_download_url", "").ifBlank { null }
-        }
-
-        private fun selectApkAssetSize(json: JSONObject): Long {
-            val apks = apkAssets(json)
-            val selected = selectApkAssetJson(apks) ?: return -1L
-            return selected.optLong("size", -1L)
-        }
-
-        private fun apkAssets(json: JSONObject): List<JSONObject> {
-            val assets = json.optJSONArray("assets") ?: return emptyList()
-            return (0 until assets.length())
-                .mapNotNull { i -> assets.optJSONObject(i) }
-                .filter { it.optString("name", "").endsWith(".apk", ignoreCase = true) }
-        }
-
-        /**
-         * APK 选择优先级：
-         * 1. 文件名含 "arm64" 且非 debug（项目 abi 仅 arm64-v8a）
-         * 2. 非 debug 的任意 APK
-         * 3. 任意 APK
-         */
-        private fun selectApkAssetJson(apks: List<JSONObject>): JSONObject? {
-            if (apks.isEmpty()) return null
-            val isDebug = { a: JSONObject -> a.optString("name").contains("debug", ignoreCase = true) }
-            val isArm64 = { a: JSONObject -> a.optString("name").contains("arm64", ignoreCase = true) }
-            return apks.firstOrNull { isArm64(it) && !isDebug(it) }
-                ?: apks.firstOrNull { !isDebug(it) }
-                ?: apks.first()
         }
     }
 }
