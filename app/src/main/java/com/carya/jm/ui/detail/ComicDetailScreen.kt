@@ -765,24 +765,6 @@ private fun DetailHeader(
             }
         }
     }
-
-    val currentDetail = state.detail
-    if (showDownloadSheet && currentDetail != null && currentDetail.episodes.isNotEmpty()) {
-        ChapterDownloadSheet(
-            episodes = currentDetail.episodes,
-            downloadedChapterIds = downloadedChapterIds,
-            onDismiss = { showDownloadSheet = false },
-            onConfirm = { selectedEpisodes, exportFormat, imageFormat ->
-                showDownloadSheet = false
-                viewModel.downloadChapters(selectedEpisodes, exportFormat, imageFormat)
-                android.widget.Toast.makeText(
-                    context,
-                    "开始下载所选的 ${selectedEpisodes.size} 个章节",
-                    android.widget.Toast.LENGTH_SHORT,
-                ).show()
-            },
-        )
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -870,24 +852,6 @@ private fun CommentItemView(
                 CommentItemView(comment = reply, isReply = true)
             }
         }
-    }
-
-    val currentDetail = state.detail
-    if (showDownloadSheet && currentDetail != null && currentDetail.episodes.isNotEmpty()) {
-        ChapterDownloadSheet(
-            episodes = currentDetail.episodes,
-            downloadedChapterIds = downloadedChapterIds,
-            onDismiss = { showDownloadSheet = false },
-            onConfirm = { selectedEpisodes, exportFormat, imageFormat ->
-                showDownloadSheet = false
-                viewModel.downloadChapters(selectedEpisodes, exportFormat, imageFormat)
-                android.widget.Toast.makeText(
-                    context,
-                    "开始下载所选的 ${selectedEpisodes.size} 个章节",
-                    android.widget.Toast.LENGTH_SHORT,
-                ).show()
-            },
-        )
     }
 }
 
@@ -1224,23 +1188,5 @@ private fun LazyTagRow(
                 )
             }
         }
-    }
-
-    val currentDetail = state.detail
-    if (showDownloadSheet && currentDetail != null && currentDetail.episodes.isNotEmpty()) {
-        ChapterDownloadSheet(
-            episodes = currentDetail.episodes,
-            downloadedChapterIds = downloadedChapterIds,
-            onDismiss = { showDownloadSheet = false },
-            onConfirm = { selectedEpisodes, exportFormat, imageFormat ->
-                showDownloadSheet = false
-                viewModel.downloadChapters(selectedEpisodes, exportFormat, imageFormat)
-                android.widget.Toast.makeText(
-                    context,
-                    "开始下载所选的 ${selectedEpisodes.size} 个章节",
-                    android.widget.Toast.LENGTH_SHORT,
-                ).show()
-            },
-        )
     }
 }
