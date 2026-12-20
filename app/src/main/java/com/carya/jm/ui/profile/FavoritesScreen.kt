@@ -13,16 +13,21 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.grid.rememberLazyGridState
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -36,15 +41,16 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.carya.jm.data.model.ComicItem
+import com.carya.jm.data.settings.AppSettings
 import com.carya.jm.ui.components.BackToTopButton
 import com.carya.jm.ui.components.ComicCard
 import com.carya.jm.ui.components.PreloadCovers
-import androidx.compose.ui.platform.LocalContext
 import kotlinx.coroutines.launch
 
 @Composable
@@ -59,18 +65,18 @@ fun FavoritesScreen(
     ),
 ) {
     val state by viewModel.state.collectAsState()
+    val gridColumns by AppSettings.gridColumnsFlow.collectAsState()
     val gridState = rememberLazyGridState()
     val scope = rememberCoroutineScope()
 
-    // Preload covers for items below the viewport (6 items ahead)
     val coverUrls = remember(state.items) { state.items.map { it.coverUrl } }
     PreloadCovers(
         gridState = gridState,
         coverUrls = coverUrls,
-        headerCount = 1,
+        headerCount = if (state.folders.isNotEmpty()) 2 else 1,
+        columns = gridColumns,
     )
 
-    // --- Infinite scroll: trigger loadMore when near the bottom ---
     val shouldLoadMore by remember {
         derivedStateOf {
             if (state.items.isEmpty() || state.isLoading || state.isLoadingMore || !state.hasMore) {
@@ -89,7 +95,6 @@ fun FavoritesScreen(
         }
     }
 
-    // --- Back-to-top visibility ---
     val showBackToTop by remember {
         derivedStateOf { gridState.firstVisibleItemIndex > 0 }
     }
@@ -100,17 +105,16 @@ fun FavoritesScreen(
             .background(MaterialTheme.colorScheme.background),
     ) {
         LazyVerticalGrid(
-            columns = GridCells.Fixed(2),
+            columns = GridCells.Fixed(gridColumns),
             state = gridState,
             modifier = Modifier.fillMaxSize(),
             contentPadding = PaddingValues(
-                horizontal = 20.dp,
+                horizontal = if (gridColumns >= 3) 14.dp else 18.dp,
                 vertical = 8.dp,
             ),
-            horizontalArrangement = Arrangement.spacedBy(12.dp),
-            verticalArrangement = Arrangement.spacedBy(16.dp),
+            horizontalArrangement = Arrangement.spacedBy(if (gridColumns >= 3) 8.dp else 12.dp),
+            verticalArrangement = Arrangement.spacedBy(if (gridColumns >= 3) 12.dp else 14.dp),
         ) {
-            // Header: back button + title + refresh
             item(span = { GridItemSpan(maxLineSpan) }) {
                 Row(
                     modifier = Modifier
@@ -138,27 +142,65 @@ fun FavoritesScreen(
                             color = MaterialTheme.colorScheme.onBackground,
                         )
                     }
-                    if (state.total > 0) {
-                        Text(
-                            text = "共 ${state.total} 部",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                    }
-                    IconButton(
-                        onClick = { viewModel.refresh() },
-                        enabled = !state.isLoading,
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.Refresh,
-                            contentDescription = "刷新",
-                            tint = MaterialTheme.colorScheme.onBackground,
-                        )
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        if (state.total > 0) {
+                            Text(
+                                text = "共 ${state.total} 部",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                        IconButton(
+                            onClick = { viewModel.refresh() },
+                            enabled = !state.isLoading,
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Refresh,
+                                contentDescription = "刷新",
+                                tint = MaterialTheme.colorScheme.onBackground,
+                            )
+                        }
                     }
                 }
             }
 
-            // --- Initial loading state ---
+            // Favorites Folder Filter Chips
+            if (state.folders.isNotEmpty()) {
+                item(span = { GridItemSpan(maxLineSpan) }) {
+                    LazyRow(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(bottom = 4.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        item(key = "folder_all") {
+                            FilterChip(
+                                selected = state.selectedFolderId == "0",
+                                onClick = { viewModel.selectFolder("0") },
+                                label = { Text("全部") },
+                                shape = RoundedCornerShape(20.dp),
+                                colors = FilterChipDefaults.filterChipColors(
+                                    selectedContainerColor = MaterialTheme.colorScheme.primary,
+                                    selectedLabelColor = MaterialTheme.colorScheme.onPrimary,
+                                ),
+                            )
+                        }
+                        items(state.folders, key = { "folder_${it.id}" }) { folder ->
+                            FilterChip(
+                                selected = state.selectedFolderId == folder.id,
+                                onClick = { viewModel.selectFolder(folder.id) },
+                                label = { Text(folder.name) },
+                                shape = RoundedCornerShape(20.dp),
+                                colors = FilterChipDefaults.filterChipColors(
+                                    selectedContainerColor = MaterialTheme.colorScheme.primary,
+                                    selectedLabelColor = MaterialTheme.colorScheme.onPrimary,
+                                ),
+                            )
+                        }
+                    }
+                }
+            }
+
             if (state.isLoading && state.items.isEmpty()) {
                 item(span = { GridItemSpan(maxLineSpan) }) {
                     Box(
@@ -175,7 +217,6 @@ fun FavoritesScreen(
                 }
             }
 
-            // --- Error state ---
             if (state.error != null && state.items.isEmpty()) {
                 item(span = { GridItemSpan(maxLineSpan) }) {
                     Column(
@@ -198,7 +239,6 @@ fun FavoritesScreen(
                 }
             }
 
-            // --- Empty state ---
             if (!state.isLoading && state.items.isEmpty() && state.error == null) {
                 item(span = { GridItemSpan(maxLineSpan) }) {
                     Box(
@@ -217,7 +257,6 @@ fun FavoritesScreen(
                 }
             }
 
-            // --- Comic cards ---
             items(
                 items = state.items,
                 key = { it.id },
@@ -227,10 +266,10 @@ fun FavoritesScreen(
                     author = item.author,
                     coverUrl = item.coverUrl,
                     onClick = { onComicClick(item) },
+                    columns = gridColumns,
                 )
             }
 
-            // --- Footer: loading more indicator ---
             if (state.isLoadingMore) {
                 item(span = { GridItemSpan(maxLineSpan) }) {
                     Box(
@@ -247,7 +286,6 @@ fun FavoritesScreen(
                 }
             }
 
-            // --- Footer: no more content ---
             if (!state.hasMore && state.items.isNotEmpty()) {
                 item(span = { GridItemSpan(maxLineSpan) }) {
                     Text(
@@ -263,7 +301,6 @@ fun FavoritesScreen(
             }
         }
 
-        // --- Back-to-top floating button ---
         BackToTopButton(
             visible = showBackToTop,
             onClick = {

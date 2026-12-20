@@ -303,6 +303,31 @@ class PythonService {
         return invoke("set_domain", payload)
     }
 
+    /** Configure or clear optional HTTP/SOCKS5 proxy URL. */
+    fun setProxy(proxyUrl: String): JSONObject {
+        val payload = JSONObject().apply {
+            put("proxy", proxyUrl)
+        }
+        return invoke("set_proxy", payload)
+    }
+
+    /** Fetch 'Must-Watch of the Week' (每周必看) comics. */
+    fun getWeeklyMustWatch(weekId: String = "", weekType: String = ""): JSONObject {
+        val payload = JSONObject().apply {
+            put("week_id", weekId)
+            put("week_type", weekType)
+        }
+        return invoke("week_must_watch", payload)
+    }
+
+    /** Fetch a shuffled selection of random comics. */
+    fun getRandomComics(count: Int = 10): JSONObject {
+        val payload = JSONObject().apply {
+            put("count", count)
+        }
+        return invoke("random_comics", payload)
+    }
+
     // ---- Generic dispatch -----------------------------------------------
 
     /** Generic dispatch -- exposed for future operations. */

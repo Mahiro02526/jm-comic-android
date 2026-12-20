@@ -2,6 +2,7 @@ package com.carya.jm
 
 import android.os.Build
 import android.os.Bundle
+import android.view.KeyEvent
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -15,6 +16,7 @@ import com.carya.jm.data.python.PythonService
 import com.carya.jm.data.settings.AppSettings
 import com.carya.jm.data.update.UpdateManager
 import com.carya.jm.ui.navigation.AppNavigation
+import com.carya.jm.ui.reader.ReaderVolumeKeyRegistry
 import com.carya.jm.ui.theme.JMTheme
 import com.carya.jm.ui.update.UpdateDialogHost
 import kotlinx.coroutines.Dispatchers
@@ -26,7 +28,6 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
-        // 自动请求当前设备支持的最高刷新率
         setHighestRefreshRate()
 
         PythonService.initialize(AndroidPlatform(this))
@@ -35,9 +36,20 @@ class MainActivity : ComponentActivity() {
         AppSettings.init(this)
         UpdateManager.init(this)
 
-        // 后台清理上次阅读的漫画图片和元数据缓存，不阻塞 UI
+        // 按配置的 LRU 缓存上限后台修剪阅读图片缓存（保留最近阅读，加快二次打开）
         lifecycleScope.launch(Dispatchers.IO) {
-            CacheManager.get().clearReadingCache()
+            CacheManager.get().trimReadingCacheIfNeeded(AppSettings.cacheMaxSizeMb)
+        }
+
+        // 应用用户已配置的自定义代理（如有）
+        val savedProxy = AppSettings.proxyUrl
+        if (savedProxy.isNotBlank()) {
+            lifecycleScope.launch(Dispatchers.IO) {
+                try {
+                    PythonService().setProxy(savedProxy)
+                } catch (_: Exception) {
+                }
+            }
         }
 
         // 后台测速
@@ -49,52 +61,52 @@ class MainActivity : ComponentActivity() {
                     .testDomains(PythonService.DOMAIN_CANDIDATES)
 
                 if (result.optBoolean("ok", false)) {
-
-                    // 保存测速结果供设置页展示
                     AppSettings.domainTestResults =
                         result.optJSONArray("results")?.toString()
 
-                    // 手动选择过域名时不覆盖；
-                    // 否则自动使用最优域名
                     if (!AppSettings.domainManual) {
                         val best = result.optJSONObject("best")
-
                         if (best != null) {
                             AppSettings.selectedDomain =
                                 best.optString("domain")
                         }
                     }
                 }
-
             } catch (_: Exception) {
-                // 测速失败不影响使用
             }
         }
 
         enableEdgeToEdge()
 
         setContent {
-            JMTheme {
+            val themeMode by AppSettings.themeModeFlow.collectAsState()
+            JMTheme(themeMode = themeMode) {
                 AppNavigation()
 
-                // 更新弹窗统一挂载在根部：状态由 UpdateManager 单一持有
                 val updateState by UpdateManager.uiState.collectAsState()
                 UpdateDialogHost(updateState)
             }
         }
     }
 
-    /**
-     * 请求当前设备支持的最高刷新率。
-     *
-     * 例如：
-     * 60Hz 设备 → 60Hz
-     * 90Hz 设备 → 90Hz
-     * 120Hz 设备 → 120Hz
-     * 144Hz 设备 → 144Hz
-     */
-    private fun setHighestRefreshRate() {
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        val handler = ReaderVolumeKeyRegistry.onVolumeStep
+        if (handler != null && AppSettings.readerVolumeKeyNav) {
+            when (event.keyCode) {
+                KeyEvent.KEYCODE_VOLUME_DOWN -> {
+                    if (event.action == KeyEvent.ACTION_DOWN) handler(1)
+                    return true
+                }
+                KeyEvent.KEYCODE_VOLUME_UP -> {
+                    if (event.action == KeyEvent.ACTION_DOWN) handler(-1)
+                    return true
+                }
+            }
+        }
+        return super.dispatchKeyEvent(event)
+    }
 
+    private fun setHighestRefreshRate() {
         val display = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             display
         } else {
@@ -108,13 +120,9 @@ class MainActivity : ComponentActivity() {
             ?: return
 
         window.attributes = window.attributes.apply {
-
-            // 优先使用最高刷新率对应的 Display Mode
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
                 preferredDisplayModeId = highestMode.modeId
             }
-
-            // 同时设置目标刷新率
             preferredRefreshRate = highestMode.refreshRate
         }
     }

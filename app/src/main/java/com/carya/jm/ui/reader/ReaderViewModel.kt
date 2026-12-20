@@ -31,7 +31,7 @@ import java.io.File
 /** Fallback aspect ratio (width / height) for typical manga pages. */
 private const val DEFAULT_ASPECT_RATIO = 2f / 3f
 
-/** Number of images to download per batch (matches Python ThreadPoolExecutor max_workers). */
+/** Number of images to download per batch. */
 private const val BATCH_SIZE = 3
 
 /** How far ahead of current position to prefetch. */
@@ -48,7 +48,6 @@ private const val PRELOAD_NEXT_CHAPTER_IMAGES = 6
 
 /** State of a single page image in the reader. */
 sealed class ReaderImageState {
-    /** [aspectRatio] = width / height, used to reserve correct space. */
     data class Loading(val index: Int, val aspectRatio: Float) : ReaderImageState()
     data class Ready(val index: Int, val path: String, val aspectRatio: Float) : ReaderImageState()
     data class Error(val index: Int, val message: String) : ReaderImageState()
@@ -61,25 +60,10 @@ data class ReaderUiState(
     val currentEpisodeId: String = "",
     val episodes: List<Episode> = emptyList(),
     val error: String? = null,
+    val initialPageIndex: Int = 0,
+    val chapterLoadNonce: Int = 0,
 )
 
-/**
- * Reader view model with batch concurrent image loading.
- *
- * **Architecture:**
- * 1. [getPhotoInfo] fetches metadata instantly (no downloads).
- * 2. A background coroutine downloads images in **batches of 8** using
- *    Python's `download_images_batch` (ThreadPoolExecutor, 8 concurrent
- *    network requests).
- * 3. Download order is **prioritized by scroll position**: images near
- *    the user's current visible index are downloaded first, then images
- *    ahead are prefetched so they're ready before the user scrolls to them.
- * 4. After each batch download completes, images are descrambled
- *    sequentially (local CPU, fast) and state is updated immediately.
- *
- * This gives near-instant first-page display and smooth continuous
- * scrolling without waiting for the entire chapter to download.
- */
 class ReaderViewModel(
     application: Application,
     private val albumId: String,
@@ -90,20 +74,14 @@ class ReaderViewModel(
     private val python = PythonService()
     private val cacheDir = application.cacheDir.absolutePath
 
-    /** 串行化对 _state 的多线程更新（并行解扰时多个 worker 同时写）。 */
     private val stateLock = Any()
-
-    /** 已触发过预加载的章节 id（避免重复预加载）。 */
     private val preloadedChapters = mutableSetOf<String>()
 
-    /** Default aspect ratio for the current chapter (from first image). */
     private var defaultAspectRatio: Float = DEFAULT_ASPECT_RATIO
-
-    /** Current visible image index, used to prioritize downloads. */
     private var currentVisibleIndex: Int = 0
-
-    /** List of pending image indices that still need downloading. */
     private var pendingIndices: List<Int> = emptyList()
+    private var lastSavedChapterId: String = ""
+    private var lastSavedPageIndex: Int = -1
 
     private val _state = MutableStateFlow(
         ReaderUiState(
@@ -117,29 +95,117 @@ class ReaderViewModel(
     private var downloadJob: Job? = null
 
     init {
-        loadChapter(photoId)
+        loadChapter(photoId, resumeSavedPage = true)
         if (episodes.isNullOrEmpty()) {
             loadEpisodes()
         }
     }
 
-    /** Update the current visible index for download prioritization. */
+    /** Update the current visible index for download prioritization and reading progress persistence. */
     fun updateVisibleIndex(index: Int) {
-        val clamped = index.coerceAtLeast(0)
+        val total = _state.value.images.size
+        val clamped = if (total > 0) index.coerceIn(0, total - 1) else index.coerceAtLeast(0)
         if (clamped != currentVisibleIndex) {
             currentVisibleIndex = clamped
-            // Re-prioritize remaining downloads if there's a significant jump.
             reprioritizeIfNeeded()
+        }
+        val chapterId = _state.value.currentEpisodeId
+        if (total > 0 && chapterId.isNotBlank() &&
+            (chapterId != lastSavedChapterId || clamped != lastSavedPageIndex)
+        ) {
+            lastSavedChapterId = chapterId
+            lastSavedPageIndex = clamped
+            val chapterTitle = currentEpisodeTitle()
+            viewModelScope.launch(Dispatchers.IO) {
+                CacheManager.get().saveReadingProgress(
+                    albumId = albumId,
+                    chapterId = chapterId,
+                    chapterTitle = chapterTitle,
+                    pageIndex = clamped,
+                    totalPages = total,
+                )
+            }
         }
     }
 
+    /** Retry downloading and descrambling a single failed page. */
+    fun retryImage(index: Int) {
+        val currentChapterId = _state.value.currentEpisodeId
+        if (currentChapterId.isBlank() || index < 0) return
+        updateImageState(index, ReaderImageState.Loading(index, defaultAspectRatio))
+        viewModelScope.launch {
+            try {
+                val res = withContext(Dispatchers.IO) {
+                    python.downloadImage(currentChapterId, index, cacheDir)
+                }
+                if (_state.value.currentEpisodeId != currentChapterId) return@launch
+                val downloaded = parseDownloadedImage(res)
+                if (downloaded == null) {
+                    updateImageState(
+                        index,
+                        ReaderImageState.Error(index, res.optString("error", "下载失败，点击重试")),
+                    )
+                    return@launch
+                }
+                val decodedDir = File(cacheDir, "photos_decoded/$currentChapterId")
+                val decodedPath = File(decodedDir, downloaded.filename).absolutePath
+                val (finalPath, ratio) = withContext(Dispatchers.IO) {
+                    val ok = ImageDescrambler.descramble(downloaded.path, decodedPath, downloaded.scrambleNum)
+                    val path = if (ok) decodedPath else downloaded.path
+                    val r = readImageAspectRatio(path) ?: defaultAspectRatio
+                    path to r
+                }
+                if (_state.value.currentEpisodeId == currentChapterId) {
+                    updateImageState(index, ReaderImageState.Ready(index, finalPath, ratio))
+                }
+            } catch (e: Exception) {
+                if (_state.value.currentEpisodeId == currentChapterId) {
+                    updateImageState(
+                        index,
+                        ReaderImageState.Error(index, e.message ?: "下载失败，点击重试"),
+                    )
+                }
+            }
+        }
+    }
+
+    fun currentChapterPosition(): Int {
+        val eps = _state.value.episodes
+        return eps.indexOfFirst { it.id == _state.value.currentEpisodeId }
+    }
+
+    fun prevEpisode(): Episode? {
+        val idx = currentChapterPosition()
+        return if (idx > 0) _state.value.episodes[idx - 1] else null
+    }
+
+    fun nextEpisode(): Episode? {
+        val idx = currentChapterPosition()
+        val eps = _state.value.episodes
+        return if (idx >= 0 && idx + 1 < eps.size) eps[idx + 1] else null
+    }
+
+    fun loadPrevChapter() {
+        prevEpisode()?.let { loadChapter(it.id, resumeSavedPage = false) }
+    }
+
+    fun loadNextChapter() {
+        nextEpisode()?.let { loadChapter(it.id, resumeSavedPage = false) }
+    }
+
     /** Load (or switch to) a chapter by photo id. */
-    fun loadChapter(newPhotoId: String) {
+    fun loadChapter(newPhotoId: String, resumeSavedPage: Boolean = false) {
         downloadJob?.cancel()
-        currentVisibleIndex = 0
+        val savedPage = if (resumeSavedPage) {
+            val saved = CacheManager.get().getReadingProgress(albumId)
+            if (saved != null && saved.chapterId == newPhotoId) saved.pageIndex else 0
+        } else {
+            0
+        }
+        currentVisibleIndex = savedPage
 
         // 1. 优先检查离线下载 — 命中则完全离线阅读，无需网络
-        if (tryLoadOffline(newPhotoId)) return
+        if (tryLoadOffline(newPhotoId, savedPage)) return
 
         // 2. 检查本地缓存 — 命中则直接展示，后台刷新
         val cachedJson = CacheManager.get().getCachedPhotoInfo(newPhotoId)
@@ -147,11 +213,12 @@ class ReaderViewModel(
             try {
                 val cachedInfo = parsePhotoInfo(JSONObject(cachedJson))
                 if (cachedInfo != null && cachedInfo.images.isNotEmpty()) {
-                    applyPhotoInfo(newPhotoId, cachedInfo, fromCache = true)
+                    applyPhotoInfo(newPhotoId, cachedInfo, initialPage = savedPage, bumpNonce = true)
                     refreshPhotoInfo(newPhotoId)
                     return
                 }
-            } catch (_: Exception) { /* 缓存损坏，走正常流程 */ }
+            } catch (_: Exception) {
+            }
         }
 
         // 3. 无缓存，显示 loading 并从网络获取
@@ -160,18 +227,13 @@ class ReaderViewModel(
             error = null,
             currentEpisodeId = newPhotoId,
             images = emptyList(),
+            initialPageIndex = savedPage,
         )
 
-        fetchPhotoInfo(newPhotoId)
+        fetchPhotoInfo(newPhotoId, savedPage)
     }
 
-    /**
-     * Try to load chapter images from the offline (downloaded) directory.
-     * Returns true if images were found and loaded, false otherwise.
-     *
-     * Enables fully offline reading for downloaded comics — no network needed.
-     */
-    private fun tryLoadOffline(newPhotoId: String): Boolean {
+    private fun tryLoadOffline(newPhotoId: String, savedPage: Int): Boolean {
         if (!DownloadManager.get().isDownloaded(albumId)) return false
 
         val offlineChapterDir = File(
@@ -193,6 +255,8 @@ class ReaderViewModel(
         }
 
         val episodeTitle = _state.value.episodes.find { it.id == newPhotoId }?.title ?: ""
+        val clampedPage = savedPage.coerceIn(0, (imageStates.size - 1).coerceAtLeast(0))
+        currentVisibleIndex = clampedPage
 
         _state.value = _state.value.copy(
             isLoading = false,
@@ -200,14 +264,15 @@ class ReaderViewModel(
             images = imageStates,
             title = episodeTitle,
             currentEpisodeId = newPhotoId,
+            initialPageIndex = clampedPage,
+            chapterLoadNonce = _state.value.chapterLoadNonce + 1,
         )
 
         pendingIndices = emptyList()
         return true
     }
 
-    /** 从网络获取 photo info 并展示。 */
-    private fun fetchPhotoInfo(newPhotoId: String) {
+    private fun fetchPhotoInfo(newPhotoId: String, savedPage: Int) {
         viewModelScope.launch {
             try {
                 val infoJson = withContext(Dispatchers.IO) {
@@ -222,10 +287,8 @@ class ReaderViewModel(
                     return@launch
                 }
 
-                // 缓存 photo info 供下次使用
                 CacheManager.get().cachePhotoInfo(newPhotoId, infoJson.toString())
-
-                applyPhotoInfo(newPhotoId, info, fromCache = false)
+                applyPhotoInfo(newPhotoId, info, initialPage = savedPage, bumpNonce = true)
             } catch (e: Exception) {
                 _state.value = _state.value.copy(
                     isLoading = false,
@@ -235,27 +298,31 @@ class ReaderViewModel(
         }
     }
 
-    /** 后台刷新 photo info，仅更新元数据，不重新触发 loading。 */
     private fun refreshPhotoInfo(newPhotoId: String) {
         viewModelScope.launch {
             try {
                 val infoJson = withContext(Dispatchers.IO) {
                     python.getPhotoInfo(newPhotoId, cacheDir)
                 }
-                // 确保用户没有已切换到其他章节
                 if (_state.value.currentEpisodeId != newPhotoId) return@launch
 
                 val info = parsePhotoInfo(infoJson)
                 if (info != null) {
                     CacheManager.get().cachePhotoInfo(newPhotoId, infoJson.toString())
-                    applyPhotoInfo(newPhotoId, info, fromCache = false)
+                    // Do not reset scroll position on background metadata refresh
+                    applyPhotoInfo(newPhotoId, info, initialPage = currentVisibleIndex, bumpNonce = false)
                 }
-            } catch (_: Exception) { /* 后台刷新失败，保持缓存数据 */ }
+            } catch (_: Exception) {
+            }
         }
     }
 
-    /** 将 PhotoInfo 应用到 UI 状态，并启动批量图片下载。 */
-    private fun applyPhotoInfo(newPhotoId: String, info: PhotoInfo, fromCache: Boolean) {
+    private fun applyPhotoInfo(
+        newPhotoId: String,
+        info: PhotoInfo,
+        initialPage: Int,
+        bumpNonce: Boolean,
+    ) {
         defaultAspectRatio = if (info.defaultWidth > 0 && info.defaultHeight > 0) {
             info.defaultWidth.toFloat() / info.defaultHeight.toFloat()
         } else {
@@ -287,15 +354,19 @@ class ReaderViewModel(
             }
         }
 
+        val clampedPage = initialPage.coerceIn(0, (imageStates.size - 1).coerceAtLeast(0))
+        currentVisibleIndex = clampedPage
+
         _state.value = _state.value.copy(
             isLoading = false,
             error = null,
             images = imageStates,
             title = info.title,
             currentEpisodeId = newPhotoId,
+            initialPageIndex = clampedPage,
+            chapterLoadNonce = if (bumpNonce) _state.value.chapterLoadNonce + 1 else _state.value.chapterLoadNonce,
         )
 
-        // Build the pending download list — skip images in cache or offline
         pendingIndices = info.images.filter { img ->
             val decodedExists = File(decodedDir, img.filename).exists()
             val offlineExists = offlineDir?.let { File(it, img.filename).exists() } ?: false
@@ -306,95 +377,62 @@ class ReaderViewModel(
             startBatchDownloads(newPhotoId, info.images)
         }
 
-        // 循环预加载：当前章节已就绪，后台预加载下一章
         preloadNextChapter(newPhotoId)
     }
 
-    /**
-     * 循环预加载：每打开/看完第 N 章，就预加载第 N+1 章的章节信息
-     * 和它的前几张图片（详情页已负责第 1 章，这里延续后续链条）。
-     * 已下载的漫画走离线阅读，跳过；preloadedChapters 去重防重复。
-     */
     private fun preloadNextChapter(currentPhotoId: String) {
         val episodes = _state.value.episodes
         if (episodes.size < 2) return
         val idx = episodes.indexOfFirst { it.id == currentPhotoId }
         if (idx < 0) return
         val next = episodes.getOrNull(idx + 1) ?: return
-        // 已下载的漫画直接离线阅读，无需预加载
         if (DownloadManager.get().isDownloaded(albumId)) return
         if (!preloadedChapters.add(next.id)) return
 
         viewModelScope.launch {
             try {
-                // 1. 下一章章节信息（Python 内存缓存 + 磁盘缓存）
                 val infoJson = withContext(Dispatchers.IO) {
                     python.getPhotoInfo(next.id, cacheDir)
                 }
                 val info = parsePhotoInfo(infoJson)
                 if (info != null && info.images.isNotEmpty()) {
                     CacheManager.get().cachePhotoInfo(next.id, infoJson.toString())
-                    // 2. 只预下载前几张，避免抢当前章节带宽
                     val firstN = info.images.take(PRELOAD_NEXT_CHAPTER_IMAGES).map { it.index }
                     withContext(Dispatchers.IO) {
                         python.downloadImagesBatch(next.id, firstN, cacheDir)
                     }
                 }
             } catch (_: Exception) {
-                // 预加载失败不影响阅读
             }
         }
     }
 
-    /**
-     * Download images in priority-ordered batches.
-     *
-     * Priority: images closest to [currentVisibleIndex] are downloaded
-     * first (with a forward bias since the user reads downward), then
-     * remaining images are downloaded in order.
-     */
     private fun startBatchDownloads(
         photoId: String,
         images: List<com.carya.jm.data.model.PhotoImageInfo>,
     ) {
         downloadJob = viewModelScope.launch {
             while (pendingIndices.isNotEmpty()) {
-                // Chapter switch guard
                 if (_state.value.currentEpisodeId != photoId) return@launch
 
-                // Build priority-ordered batch from pending indices.
                 val batch = buildPriorityBatch(pendingIndices)
-
-                // 1. Batch download raw images (Python, 8 concurrent network requests)
                 val batchResults = withContext(Dispatchers.IO) {
                     python.downloadImagesBatch(photoId, batch, cacheDir)
                 }
 
-                // Chapter switch guard after network round-trip
                 if (_state.value.currentEpisodeId != photoId) return@launch
 
-                // 2. 并行解扰本批图片，每张完成立即显示
                 val resultsArray = batchResults.optJSONArray("images")
                 if (resultsArray != null) {
                     descrambleBatch(photoId, images, resultsArray)
                 }
 
-                // Remove completed indices from pending list
                 val completedIndices = batch.toSet()
                 pendingIndices = pendingIndices.filter { it !in completedIndices }
             }
         }
     }
 
-    /**
-     * Build a batch of [BATCH_SIZE] indices from [pending], ordered by
-     * proximity to [currentVisibleIndex] with a forward bias.
-     *
-     * Priority order:
-     * 1. Current position ± PREFETCH_BEHIND
-     * 2. Next PREFETCH_AHEAD images after current
-     * 3. Remaining in order
-     */
     private fun buildPriorityBatch(pending: List<Int>): List<Int> {
         if (pending.isEmpty()) return emptyList()
 
@@ -402,7 +440,6 @@ class ReaderViewModel(
         val result = mutableListOf<Int>()
         val remaining = pending.toMutableList()
 
-        // 1. Backfill: a few images behind current position (if pending)
         for (i in maxOf(0, current - PREFETCH_BEHIND) until current) {
             if (i in remaining && result.size < BATCH_SIZE) {
                 result.add(i)
@@ -410,7 +447,6 @@ class ReaderViewModel(
             }
         }
 
-        // 2. Prefetch ahead: images from current to current + PREFETCH_AHEAD
         for (i in current..(current + PREFETCH_AHEAD)) {
             if (i in remaining && result.size < BATCH_SIZE) {
                 result.add(i)
@@ -418,7 +454,6 @@ class ReaderViewModel(
             }
         }
 
-        // 3. Fill remaining slots with next available indices
         while (result.size < BATCH_SIZE && remaining.isNotEmpty()) {
             result.add(remaining.first())
             remaining.removeAt(0)
@@ -427,22 +462,11 @@ class ReaderViewModel(
         return result
     }
 
-    /**
-     * Re-prioritize downloads if the user has scrolled significantly.
-     * Cancels the current download job and restarts with new priority.
-     */
     private fun reprioritizeIfNeeded() {
-        // Only reprioritize if there are still pending downloads
         if (pendingIndices.isEmpty()) return
-
-        // Restart the download job with updated priority
         downloadJob?.cancel()
-
-        // Re-launch with new priority order
         downloadJob = viewModelScope.launch {
             val photoId = _state.value.currentEpisodeId
-
-            // Rebuild pending list from current state (some may have completed)
             pendingIndices = _state.value.images
                 .filterIsInstance<ReaderImageState.Loading>()
                 .map { it.index }
@@ -451,7 +475,6 @@ class ReaderViewModel(
                 if (_state.value.currentEpisodeId != photoId) return@launch
 
                 val batch = buildPriorityBatch(pendingIndices)
-
                 val batchResults = withContext(Dispatchers.IO) {
                     python.downloadImagesBatch(photoId, batch, cacheDir)
                 }
@@ -460,7 +483,6 @@ class ReaderViewModel(
 
                 val resultsArray = batchResults.optJSONArray("images")
                 if (resultsArray != null) {
-                    // Re-fetch images list from info for filename lookup
                     val imagesList = getPhotoImagesList(photoId)
                     descrambleBatch(photoId, imagesList, resultsArray)
                 }
@@ -471,7 +493,6 @@ class ReaderViewModel(
         }
     }
 
-    /** Get the PhotoImageInfo list from cached photo info, or empty if unavailable. */
     private fun getPhotoImagesList(photoId: String): List<com.carya.jm.data.model.PhotoImageInfo> {
         val cachedJson = CacheManager.get().getCachedPhotoInfo(photoId) ?: return emptyList()
         return try {
@@ -481,11 +502,6 @@ class ReaderViewModel(
         }
     }
 
-    /**
-     * 并行解扰一批已下载的图片（本地 CPU 操作），**每张完成立即更新 UI**
-     * （不再等整批处理完才一起显示）。用 [DESCRAMBLE_WORKERS] 个 worker：
-     * 全分辨率图片内存占用大，2 个并发在速度与峰值内存之间取得平衡。
-     */
     @OptIn(ExperimentalCoroutinesApi::class)
     private suspend fun descrambleBatch(
         photoId: String,
@@ -508,7 +524,7 @@ class ReaderViewModel(
                                     index,
                                     ReaderImageState.Error(
                                         index,
-                                        resultJson.optString("error", "下载失败"),
+                                        resultJson.optString("error", "下载失败，点击重试"),
                                     ),
                                 )
                             }
@@ -520,8 +536,6 @@ class ReaderViewModel(
                         val imgInfo = imagesList.find { it.index == downloaded.index }
                         val num = imgInfo?.scrambleNum ?: downloaded.scrambleNum
 
-                        // Descramble + read actual dimensions in one IO block,
-                        // then publish immediately — 该图片一完成就显示。
                         val success = ImageDescrambler.descramble(rawPath, decodedPath, num)
                         val path = if (success) decodedPath else rawPath
                         val r = readImageAspectRatio(path) ?: defaultAspectRatio
@@ -535,7 +549,6 @@ class ReaderViewModel(
         }
     }
 
-    /** Update a single image state in the list (synchronized for parallel writers). */
     private fun updateImageState(index: Int, newState: ReaderImageState) {
         synchronized(stateLock) {
             val current = _state.value.images.toMutableList()
@@ -546,7 +559,6 @@ class ReaderViewModel(
         }
     }
 
-    /** Read the actual width/height ratio of an image file without loading the full bitmap. */
     private fun readImageAspectRatio(path: String): Float? {
         return try {
             val options = BitmapFactory.Options().apply { inJustDecodeBounds = true }
@@ -561,7 +573,6 @@ class ReaderViewModel(
         }
     }
 
-    /** Fetch album detail so the chapter selector has the full episode list. */
     private fun loadEpisodes() {
         viewModelScope.launch {
             try {
@@ -573,12 +584,10 @@ class ReaderViewModel(
                     _state.value = _state.value.copy(episodes = detail.episodes)
                 }
             } catch (_: Exception) {
-                // Episodes are optional; the reader still works without them.
             }
         }
     }
 
-    /** Friendly title for the chapter currently being shown. */
     fun currentEpisodeTitle(): String {
         val ep = _state.value.episodes.find { it.id == _state.value.currentEpisodeId }
         return when {

@@ -1,12 +1,16 @@
 package com.carya.jm.ui.settings
 
+import android.widget.Toast
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -22,31 +26,44 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.CleaningServices
+import androidx.compose.material.icons.filled.Public
 import androidx.compose.material.icons.filled.SystemUpdateAlt
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.carya.jm.data.cache.CacheManager
 import com.carya.jm.data.python.PythonService
 import com.carya.jm.data.settings.AppSettings
 import com.carya.jm.data.update.UpdateManager
@@ -54,14 +71,13 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
+import java.util.Locale
 
-/** 单个域名的测速结果。 */
 private data class DomainTestResult(
     val domain: String,
     val avgLatencyMs: Double?,
 )
 
-/** 解析 test_domains 返回的 results 数组。 */
 private fun parseDomainResults(json: String?): List<DomainTestResult> {
     if (json.isNullOrBlank()) return emptyList()
     return try {
@@ -78,18 +94,45 @@ private fun parseDomainResults(json: String?): List<DomainTestResult> {
     }
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
+private fun formatCacheSize(bytes: Long): String = when {
+    bytes >= 1024L * 1024L * 1024L -> String.format(Locale.US, "%.2f GB", bytes / (1024f * 1024f * 1024f))
+    bytes >= 1024L * 1024L -> String.format(Locale.US, "%.1f MB", bytes / (1024f * 1024f))
+    bytes >= 1024L -> String.format(Locale.US, "%.1f KB", bytes / 1024f)
+    else -> "$bytes B"
+}
+
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 fun SettingsScreen(
     onBack: () -> Unit,
 ) {
+    val themeMode by AppSettings.themeModeFlow.collectAsState()
+    val gridColumns by AppSettings.gridColumnsFlow.collectAsState()
+    val readerMode by AppSettings.readerModeFlow.collectAsState()
+
+    var keepScreenOn by remember { mutableStateOf(AppSettings.readerKeepScreenOn) }
+    var volumeKeyNav by remember { mutableStateOf(AppSettings.readerVolumeKeyNav) }
     var storeZip by remember { mutableStateOf(AppSettings.storeZipToDownloads) }
+    var cacheLimitMb by remember { mutableIntStateOf(AppSettings.cacheMaxSizeMb) }
+    var cacheSizeBytes by remember { mutableLongStateOf(0L) }
+    var clearingCache by remember { mutableStateOf(false) }
+
+    var proxyUrl by remember { mutableStateOf(AppSettings.proxyUrl) }
+    var showProxyDialog by remember { mutableStateOf(false) }
+
     var selectedDomain by remember { mutableStateOf(AppSettings.selectedDomain) }
     var domainManual by remember { mutableStateOf(AppSettings.domainManual) }
     var domainResults by remember { mutableStateOf(parseDomainResults(AppSettings.domainTestResults)) }
     var testing by remember { mutableStateOf(false) }
+
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
+
+    LaunchedEffect(Unit) {
+        cacheSizeBytes = withContext(Dispatchers.IO) {
+            CacheManager.get().getReadingCacheSizeBytes()
+        }
+    }
 
     fun runSpeedTest(applyBest: Boolean) {
         if (testing) return
@@ -148,6 +191,74 @@ fun SettingsScreen(
         AppSettings.domainManual = true
     }
 
+    if (showProxyDialog) {
+        var inputText by remember(proxyUrl) { mutableStateOf(proxyUrl) }
+        var errorText by remember { mutableStateOf<String?>(null) }
+
+        AlertDialog(
+            onDismissRequest = { showProxyDialog = false },
+            title = { Text("自定义网络代理") },
+            text = {
+                Column {
+                    Text(
+                        text = "支持 HTTP / HTTPS / SOCKS5 代理（如 http://127.0.0.1:7890 或 socks5://127.0.0.1:1080）。留空表示直连。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Spacer(modifier = Modifier.height(12.dp))
+                    OutlinedTextField(
+                        value = inputText,
+                        onValueChange = {
+                            inputText = it
+                            errorText = null
+                        },
+                        singleLine = true,
+                        placeholder = { Text("http://127.0.0.1:7890") },
+                        isError = errorText != null,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    if (errorText != null) {
+                        Spacer(modifier = Modifier.height(6.dp))
+                        Text(
+                            text = errorText!!,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.error,
+                        )
+                    }
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showProxyDialog = false }) { Text("取消") }
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    val trimmed = inputText.trim()
+                    scope.launch {
+                        val res = withContext(Dispatchers.IO) {
+                            try {
+                                PythonService().setProxy(trimmed)
+                            } catch (e: Exception) {
+                                org.json.JSONObject().put("ok", false).put("error", e.message ?: "设置失败")
+                            }
+                        }
+                        if (res.optBoolean("ok", false)) {
+                            AppSettings.proxyUrl = trimmed
+                            proxyUrl = trimmed
+                            showProxyDialog = false
+                            Toast.makeText(
+                                context,
+                                if (trimmed.isEmpty()) "已关闭代理（直连模式）" else "代理已生效",
+                                Toast.LENGTH_SHORT,
+                            ).show()
+                        } else {
+                            errorText = res.optString("error", "代理格式无效")
+                        }
+                    }
+                }) { Text("保存") }
+            },
+        )
+    }
+
     Scaffold(
         topBar = {
             TopAppBar(
@@ -165,19 +276,89 @@ fun SettingsScreen(
                 .fillMaxSize()
                 .padding(innerPadding),
         ) {
-            item { SectionHeader("网络域名") }
-
+            // ---- 外观 ----
+            item { SectionHeader("外观") }
             item {
-                Text(
-                    text = "当前使用：${selectedDomain ?: "未选择（jmcomic 默认域名）"}",
-                    style = MaterialTheme.typography.bodyMedium,
-                    fontWeight = FontWeight.Medium,
-                    color = MaterialTheme.colorScheme.primary,
-                    modifier = Modifier.padding(horizontal = 20.dp, vertical = 2.dp),
+                ChipGroupSettingItem(
+                    title = "主题模式",
+                    options = listOf(
+                        AppSettings.THEME_SYSTEM to "跟随系统",
+                        AppSettings.THEME_LIGHT to "浅色",
+                        AppSettings.THEME_DARK to "深色",
+                        AppSettings.THEME_AMOLED to "纯黑 AMOLED",
+                    ),
+                    selectedKey = themeMode,
+                    onSelect = { AppSettings.themeMode = it },
+                )
+            }
+            item {
+                ChipGroupSettingItem(
+                    title = "漫画封面网格列数",
+                    options = listOf(
+                        "2" to "2 列（大封面）",
+                        "3" to "3 列（紧凑）",
+                    ),
+                    selectedKey = gridColumns.toString(),
+                    onSelect = { AppSettings.gridColumns = it.toIntOrNull() ?: 2 },
                 )
             }
 
-            // ── Auto / Manual toggle ──
+            // ---- 阅读器 ----
+            item { SectionHeader("阅读器") }
+            item {
+                ChipGroupSettingItem(
+                    title = "默认阅读方向",
+                    options = listOf(
+                        AppSettings.READER_VERTICAL to "竖向条漫",
+                        AppSettings.READER_PAGED_LTR to "左→右翻页",
+                        AppSettings.READER_PAGED_RTL to "右→左日漫",
+                    ),
+                    selectedKey = readerMode,
+                    onSelect = { AppSettings.readerMode = it },
+                )
+            }
+            item {
+                SwitchSettingItem(
+                    title = "阅读时保持屏幕常亮",
+                    subtitle = "防止阅读期间自动息屏",
+                    checked = keepScreenOn,
+                    onCheckedChange = {
+                        keepScreenOn = it
+                        AppSettings.readerKeepScreenOn = it
+                    },
+                )
+            }
+            item {
+                SwitchSettingItem(
+                    title = "音量键翻页 / 滚动",
+                    subtitle = "阅读时按音量减向下翻页，音量加向上翻页",
+                    checked = volumeKeyNav,
+                    onCheckedChange = {
+                        volumeKeyNav = it
+                        AppSettings.readerVolumeKeyNav = it
+                    },
+                )
+            }
+
+            // ---- 网络与代理 ----
+            item { SectionHeader("网络与代理") }
+            item {
+                ActionSettingItem(
+                    icon = Icons.Filled.Public,
+                    title = "自定义代理 (HTTP / SOCKS5)",
+                    subtitle = if (proxyUrl.isBlank()) "当前直连（点击配置本地或远程代理）" else "当前代理：$proxyUrl",
+                    onClick = { showProxyDialog = true },
+                )
+            }
+            item {
+                Text(
+                    text = "当前 API 域名：${selectedDomain ?: "未选择（jmcomic 默认域名）"}",
+                    style = MaterialTheme.typography.bodyMedium,
+                    fontWeight = FontWeight.Medium,
+                    color = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.padding(horizontal = 20.dp, vertical = 6.dp),
+                )
+            }
             item {
                 DomainToggleRow(
                     title = "自动选择（推荐）",
@@ -186,7 +367,6 @@ fun SettingsScreen(
                     onClick = { selectAuto() },
                 )
             }
-
             item {
                 DomainToggleRow(
                     title = "手动选择",
@@ -195,8 +375,6 @@ fun SettingsScreen(
                     onClick = { selectManual() },
                 )
             }
-
-            // ── Expanded domain list (Manual mode only) ──
             if (domainManual) {
                 item {
                     AnimatedVisibility(
@@ -251,7 +429,47 @@ fun SettingsScreen(
                 }
             }
 
-            item { SectionHeader("下载") }
+            // ---- 缓存与下载 ----
+            item { SectionHeader("缓存与下载") }
+            item {
+                ChipGroupSettingItem(
+                    title = "图片缓存上限（LRU 智能保留最近阅读）",
+                    options = listOf(
+                        "100" to "100 MB",
+                        "300" to "300 MB",
+                        "500" to "500 MB",
+                        "1000" to "1 GB",
+                        "0" to "每次启动清空",
+                    ),
+                    selectedKey = cacheLimitMb.toString(),
+                    onSelect = {
+                        val v = it.toIntOrNull() ?: 300
+                        cacheLimitMb = v
+                        AppSettings.cacheMaxSizeMb = v
+                    },
+                )
+            }
+            item {
+                ActionSettingItem(
+                    icon = Icons.Filled.CleaningServices,
+                    title = "清理图片缓存",
+                    subtitle = if (clearingCache) "正在清理…" else "当前阅读缓存占用：${formatCacheSize(cacheSizeBytes)}",
+                    onClick = {
+                        if (clearingCache) return@ActionSettingItem
+                        clearingCache = true
+                        scope.launch {
+                            withContext(Dispatchers.IO) {
+                                CacheManager.get().clearReadingCache()
+                            }
+                            cacheSizeBytes = withContext(Dispatchers.IO) {
+                                CacheManager.get().getReadingCacheSizeBytes()
+                            }
+                            clearingCache = false
+                            Toast.makeText(context, "图片缓存已清理", Toast.LENGTH_SHORT).show()
+                        }
+                    },
+                )
+            }
             item {
                 SwitchSettingItem(
                     title = "在下载目录保存副本",
@@ -264,6 +482,7 @@ fun SettingsScreen(
                 )
             }
 
+            // ---- 关于 ----
             item { SectionHeader("关于") }
             item {
                 val currentVersion = remember {
@@ -275,18 +494,60 @@ fun SettingsScreen(
                     }
                 }
                 ActionSettingItem(
+                    icon = Icons.Filled.SystemUpdateAlt,
                     title = "检查更新",
                     subtitle = "当前版本 $currentVersion，点击检查 GitHub 上的最新版本",
-                    onClick = {
-                        UpdateManager.checkForUpdate()
-                    },
+                    onClick = { UpdateManager.checkForUpdate() },
                 )
+            }
+            item { Spacer(modifier = Modifier.height(32.dp)) }
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun ChipGroupSettingItem(
+    title: String,
+    options: List<Pair<String, String>>,
+    selectedKey: String,
+    onSelect: (String) -> Unit,
+) {
+    Surface(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp, vertical = 2.dp),
+        shape = RoundedCornerShape(10.dp),
+        color = MaterialTheme.colorScheme.surface,
+    ) {
+        Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp)) {
+            Text(
+                text = title,
+                style = MaterialTheme.typography.bodyLarge,
+                color = MaterialTheme.colorScheme.onSurface,
+            )
+            Spacer(modifier = Modifier.height(8.dp))
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                options.forEach { (key, label) ->
+                    FilterChip(
+                        selected = selectedKey == key,
+                        onClick = { onSelect(key) },
+                        label = { Text(label) },
+                        shape = RoundedCornerShape(18.dp),
+                        colors = FilterChipDefaults.filterChipColors(
+                            selectedContainerColor = MaterialTheme.colorScheme.primary,
+                            selectedLabelColor = MaterialTheme.colorScheme.onPrimary,
+                        ),
+                    )
+                }
             }
         }
     }
 }
 
-/** Auto/Manual 选择行（单选样式，圆形指示器）。 */
 @Composable
 private fun DomainToggleRow(
     title: String,
@@ -351,7 +612,6 @@ private fun DomainToggleRow(
     }
 }
 
-/** 域名选择行（手动模式展开后使用）。 */
 @Composable
 private fun DomainRow(
     title: String,
@@ -436,7 +696,7 @@ private fun SwitchSettingItem(
         modifier = Modifier
             .fillMaxWidth()
             .padding(horizontal = 16.dp, vertical = 2.dp),
-        shape = RoundedCornerShape(8.dp),
+        shape = RoundedCornerShape(10.dp),
         color = MaterialTheme.colorScheme.surface,
     ) {
         Row(
@@ -475,9 +735,9 @@ private fun SwitchSettingItem(
     }
 }
 
-/** 可点击的设置项（右侧带箭头），样式与 SwitchSettingItem 一致。 */
 @Composable
 private fun ActionSettingItem(
+    icon: ImageVector,
     title: String,
     subtitle: String,
     onClick: () -> Unit,
@@ -487,7 +747,7 @@ private fun ActionSettingItem(
             .fillMaxWidth()
             .padding(horizontal = 16.dp, vertical = 2.dp)
             .clickable(onClick = onClick),
-        shape = RoundedCornerShape(8.dp),
+        shape = RoundedCornerShape(10.dp),
         color = MaterialTheme.colorScheme.surface,
     ) {
         Row(
@@ -495,7 +755,7 @@ private fun ActionSettingItem(
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Icon(
-                imageVector = Icons.Filled.SystemUpdateAlt,
+                imageVector = icon,
                 contentDescription = null,
                 tint = MaterialTheme.colorScheme.primary,
                 modifier = Modifier.size(20.dp),

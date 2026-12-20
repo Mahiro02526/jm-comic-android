@@ -1,5 +1,6 @@
 package com.carya.jm.ui.detail
 
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -26,9 +27,11 @@ import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Favorite
+import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.outlined.FavoriteBorder
 import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.Button
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
@@ -66,6 +69,8 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 import kotlinx.coroutines.launch
 import coil.compose.AsyncImage
 import coil.request.ImageRequest
+import com.carya.jm.data.cache.CacheManager
+import com.carya.jm.data.cache.ReadingProgress
 import com.carya.jm.data.download.DownloadProgress
 import com.carya.jm.ui.components.BackToTopButton
 import com.carya.jm.data.model.ComicDetail
@@ -77,6 +82,8 @@ fun ComicDetailScreen(
     albumId: String,
     onBack: () -> Unit,
     onReadChapter: (photoId: String, episodes: List<com.carya.jm.data.model.Episode>) -> Unit,
+    onTagClick: (String) -> Unit = {},
+    onAuthorClick: (String) -> Unit = {},
     comicItem: ComicItem? = null,
 ) {
     val context = LocalContext.current
@@ -94,6 +101,10 @@ fun ComicDetailScreen(
     val downloadProgress by viewModel.downloadProgress.collectAsState()
     val isFavorited by viewModel.isFavorited.collectAsState()
     val commentsState by viewModel.commentsState.collectAsState()
+    val progressVersion by CacheManager.get().progressVersion.collectAsState()
+    val savedProgress = remember(albumId, progressVersion) {
+        CacheManager.get().getReadingProgress(albumId)
+    }
     var selectedTab by remember { mutableIntStateOf(0) }
     val listState = rememberLazyListState()
     val scope = rememberCoroutineScope()
@@ -204,10 +215,14 @@ fun ComicDetailScreen(
                     item(key = "header") {
                         DetailHeader(
                             detail = detail,
+                            savedProgress = savedProgress,
+                            onTagClick = onTagClick,
+                            onAuthorClick = onAuthorClick,
                             onReadChapter = { photoId, episodes ->
-                                val firstEp = detail.episodes.firstOrNull()
-                                if (firstEp != null) {
-                                    viewModel.recordReadHistory(firstEp.id, firstEp.title)
+                                val targetEp = detail.episodes.find { it.id == photoId }
+                                    ?: detail.episodes.firstOrNull()
+                                if (targetEp != null) {
+                                    viewModel.recordReadHistory(targetEp.id, targetEp.title)
                                 }
                                 onReadChapter(photoId, episodes)
                             },
@@ -526,6 +541,9 @@ fun ComicDetailScreen(
 @Composable
 private fun DetailHeader(
     detail: ComicDetail,
+    savedProgress: ReadingProgress?,
+    onTagClick: (String) -> Unit,
+    onAuthorClick: (String) -> Unit,
     onReadChapter: (photoId: String, episodes: List<com.carya.jm.data.model.Episode>) -> Unit,
 ) {
     Column(modifier = Modifier.fillMaxWidth()) {
@@ -570,45 +588,84 @@ private fun DetailHeader(
 
                 if (detail.author.isNotBlank()) {
                     Spacer(modifier = Modifier.height(8.dp))
-                    Text(
-                        text = "作者: ${detail.author}",
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
+                    Surface(
+                        onClick = { onAuthorClick(detail.author) },
+                        shape = RoundedCornerShape(8.dp),
+                        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                text = "作者: ${detail.author}",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.primary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Icon(
+                                imageVector = Icons.Default.Search,
+                                contentDescription = "搜索该作者",
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(13.dp),
+                            )
+                        }
+                    }
                 }
 
                 if (detail.id.isNotBlank()) {
-                    Spacer(modifier = Modifier.height(4.dp))
+                    Spacer(modifier = Modifier.height(6.dp))
                     JmIdChip(jmId = detail.id)
                 }
 
-                if (detail.pageCount > 0) {
-                    Spacer(modifier = Modifier.height(4.dp))
-                    Text(
-                        text = "頁數: ${detail.pageCount}",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
-
-                if (detail.episodes.isNotEmpty()) {
-                    Spacer(modifier = Modifier.height(4.dp))
-                    Text(
-                        text = "章節: ${detail.episodes.size}",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
+                Row(
+                    modifier = Modifier.padding(top = 6.dp),
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    if (detail.pageCount > 0) {
+                        Text(
+                            text = "页数: ${detail.pageCount}",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    if (detail.episodes.isNotEmpty()) {
+                        Text(
+                            text = "章节: ${detail.episodes.size}",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    if (detail.likes.isNotBlank()) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Icon(
+                                imageVector = Icons.Filled.Favorite,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.error.copy(alpha = 0.85f),
+                                modifier = Modifier.size(13.dp),
+                            )
+                            Spacer(modifier = Modifier.width(3.dp))
+                            Text(
+                                text = detail.likes,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                    }
                 }
             }
         }
 
         if (detail.tags.isNotEmpty()) {
-            LazyTagRow(tags = detail.tags)
+            LazyTagRow(tags = detail.tags, onTagClick = onTagClick)
         }
 
         if (detail.description.isNotBlank()) {
             SectionTitle(
-                text = "簡介",
+                text = "简介",
                 modifier = Modifier.padding(start = 20.dp, top = 12.dp),
             )
             Text(
@@ -620,13 +677,47 @@ private fun DetailHeader(
         }
 
         if (detail.episodes.isNotEmpty()) {
-            Button(
-                onClick = { onReadChapter(detail.episodes.first().id, detail.episodes) },
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 20.dp, vertical = 8.dp),
-            ) {
-                Text("开始阅读")
+            val resumeEpisode = savedProgress?.let { prog ->
+                detail.episodes.find { it.id == prog.chapterId }
+            }
+            if (savedProgress != null && resumeEpisode != null) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 20.dp, vertical = 8.dp),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Button(
+                        onClick = { onReadChapter(resumeEpisode.id, detail.episodes) },
+                        modifier = Modifier.weight(1f),
+                    ) {
+                        val pageHint = "第 ${savedProgress.pageIndex + 1} 页"
+                        val epHint = if (detail.episodes.size > 1) {
+                            "${resumeEpisode.title.ifBlank { "第${resumeEpisode.index}话" }} · $pageHint"
+                        } else {
+                            pageHint
+                        }
+                        Text(
+                            text = "继续阅读 ($epHint)",
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    OutlinedButton(
+                        onClick = { onReadChapter(detail.episodes.first().id, detail.episodes) },
+                    ) {
+                        Text("从头")
+                    }
+                }
+            } else {
+                Button(
+                    onClick = { onReadChapter(detail.episodes.first().id, detail.episodes) },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 20.dp, vertical = 8.dp),
+                ) {
+                    Text("开始阅读")
+                }
             }
         }
     }
@@ -812,7 +903,10 @@ private fun JmIdChip(jmId: String) {
 }
 
 @Composable
-private fun LazyTagRow(tags: List<String>) {
+private fun LazyTagRow(
+    tags: List<String>,
+    onTagClick: (String) -> Unit,
+) {
     LazyRow(
         modifier = Modifier.fillMaxWidth(),
         contentPadding = PaddingValues(horizontal = 20.dp),
@@ -820,14 +914,16 @@ private fun LazyTagRow(tags: List<String>) {
     ) {
         items(tags) { tag ->
             Surface(
-                shape = RoundedCornerShape(6.dp),
-                color = MaterialTheme.colorScheme.surfaceVariant,
+                onClick = { onTagClick(tag) },
+                shape = RoundedCornerShape(16.dp),
+                color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                border = BorderStroke(0.5.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f)),
             ) {
                 Text(
-                    text = tag,
+                    text = "# $tag",
                     style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                    color = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
                 )
             }
         }

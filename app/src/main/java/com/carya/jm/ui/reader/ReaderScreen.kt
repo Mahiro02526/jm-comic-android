@@ -1,6 +1,7 @@
 package com.carya.jm.ui.reader
 
 import android.app.Activity
+import android.view.WindowManager
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -8,58 +9,89 @@ import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.calculatePan
+import androidx.compose.foundation.gestures.calculateZoom
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.scrollBy
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
-import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.asPaddingValues
+import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBars
-import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBars
-import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.pager.HorizontalPager
+import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.KeyboardArrowLeft
+import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.ArrowDropDown
 import androidx.compose.material.icons.filled.ArrowDropUp
+import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Tune
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.Slider
+import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
-import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.positionChanged
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
@@ -67,6 +99,15 @@ import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.viewmodel.compose.viewModel
 import coil.compose.AsyncImage
 import com.carya.jm.data.model.Episode
+import com.carya.jm.data.settings.AppSettings
+import kotlinx.coroutines.launch
+import kotlin.math.roundToInt
+
+/** Hook registered while ReaderScreen is active so MainActivity can forward volume-key events. */
+object ReaderVolumeKeyRegistry {
+    @Volatile
+    var onVolumeStep: ((delta: Int) -> Boolean)? = null
+}
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -87,65 +128,220 @@ fun ReaderScreen(
         ),
     )
     val state by viewModel.state.collectAsState()
+    val readerMode by AppSettings.readerModeFlow.collectAsState()
+    var keepScreenOn by remember { mutableStateOf(AppSettings.readerKeepScreenOn) }
+    var volumeKeyNav by remember { mutableStateOf(AppSettings.readerVolumeKeyNav) }
 
-    // ---- Immersive mode: hide system bars while reading --------------------
+    val scope = rememberCoroutineScope()
+
+    // ---- Immersive mode + keep screen on -----------------------------------
     val view = LocalView.current
-    DisposableEffect(Unit) {
+    DisposableEffect(keepScreenOn) {
         val window = (view.context as? Activity)?.window
         val controller = window?.let { WindowInsetsControllerCompat(it, view) }
         controller?.hide(WindowInsetsCompat.Type.systemBars())
         controller?.systemBarsBehavior =
             WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
         window?.let { WindowCompat.setDecorFitsSystemWindows(it, false) }
+        if (keepScreenOn) {
+            window?.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        } else {
+            window?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        }
 
         onDispose {
+            window?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
             controller?.show(WindowInsetsCompat.Type.systemBars())
             window?.let { WindowCompat.setDecorFitsSystemWindows(it, true) }
         }
     }
 
     // ---- UI state ----------------------------------------------------------
-    var uiVisible by rememberSaveable { mutableStateOf(true) }
+    var uiVisible by rememberSaveable { mutableStateOf(false) }
     var showChapterSheet by rememberSaveable { mutableStateOf(false) }
-    val listState = rememberLazyListState()
+    var showSettingsSheet by rememberSaveable { mutableStateOf(false) }
 
-    // Scroll to top whenever a chapter finishes loading so the reader
-    // always starts at the first page, not stuck in the middle.
-    LaunchedEffect(state.currentEpisodeId, state.isLoading) {
-        if (!state.isLoading) {
-            listState.scrollToItem(0)
+    val listState = rememberLazyListState()
+    val totalPages = state.images.size
+    val pagerState = rememberPagerState(
+        initialPage = 0,
+        pageCount = { totalPages.coerceAtLeast(1) },
+    )
+
+    // Zoom & pan state (reset on chapter change or mode switch)
+    var zoomScale by remember { mutableFloatStateOf(1f) }
+    var zoomOffset by remember { mutableStateOf(Offset.Zero) }
+    var containerSize by remember { mutableStateOf(IntSize.Zero) }
+
+    // Track current 0-based page index cleanly across both vertical and paged modes
+    var currentPageIndex by remember { mutableIntStateOf(0) }
+    var isDraggingSlider by remember { mutableStateOf(false) }
+    var sliderDragPage by remember { mutableFloatStateOf(0f) }
+
+    // Scroll to resumed / initial page when a chapter loads
+    LaunchedEffect(state.chapterLoadNonce, readerMode) {
+        if (!state.isLoading && state.images.isNotEmpty()) {
+            val target = state.initialPageIndex.coerceIn(0, state.images.lastIndex)
+            zoomScale = 1f
+            zoomOffset = Offset.Zero
+            currentPageIndex = target
+            if (readerMode == AppSettings.READER_VERTICAL) {
+                listState.scrollToItem(target)
+            } else {
+                pagerState.scrollToPage(target)
+            }
         }
     }
 
-    // Track scroll position to prioritize image downloads around the
-    // user's current reading position. When the user scrolls to a new
-    // page, the ViewModel re-prioritizes the download queue so the
-    // next few images are fetched first.
-    LaunchedEffect(listState, state.currentEpisodeId) {
-        snapshotFlow { listState.firstVisibleItemIndex }
-            .collect { index ->
-                viewModel.updateVisibleIndex(index)
-            }
+    // Sync visible page index -> ViewModel (download prioritization + reading progress save)
+    LaunchedEffect(listState, state.currentEpisodeId, readerMode, totalPages) {
+        if (readerMode == AppSettings.READER_VERTICAL) {
+            snapshotFlow { listState.firstVisibleItemIndex }
+                .collect { idx ->
+                    if (totalPages > 0) {
+                        val clamped = idx.coerceIn(0, totalPages - 1)
+                        currentPageIndex = clamped
+                        viewModel.updateVisibleIndex(clamped)
+                    }
+                }
+        }
     }
 
-    // Reading progress: current page / total pages (0..1)
+    LaunchedEffect(pagerState, state.currentEpisodeId, readerMode, totalPages) {
+        if (readerMode != AppSettings.READER_VERTICAL) {
+            snapshotFlow { pagerState.currentPage }
+                .collect { page ->
+                    if (totalPages > 0) {
+                        val clamped = page.coerceIn(0, totalPages - 1)
+                        currentPageIndex = clamped
+                        viewModel.updateVisibleIndex(clamped)
+                    }
+                }
+        }
+    }
+
+    // Volume-key page navigation hook
+    DisposableEffect(volumeKeyNav, readerMode, totalPages) {
+        if (volumeKeyNav) {
+            ReaderVolumeKeyRegistry.onVolumeStep = { delta ->
+                if (totalPages > 0) {
+                    scope.launch {
+                        if (readerMode == AppSettings.READER_VERTICAL) {
+                            val scrollPx = (containerSize.height * 0.72f).coerceAtLeast(600f)
+                            listState.scrollBy(delta * scrollPx)
+                        } else {
+                            val next = (pagerState.currentPage + delta).coerceIn(0, totalPages - 1)
+                            pagerState.animateScrollToPage(next)
+                        }
+                    }
+                    true
+                } else {
+                    false
+                }
+            }
+        } else {
+            ReaderVolumeKeyRegistry.onVolumeStep = null
+        }
+        onDispose {
+            ReaderVolumeKeyRegistry.onVolumeStep = null
+        }
+    }
+
+    val displayedPageIndex by remember {
+        derivedStateOf {
+            if (isDraggingSlider) sliderDragPage.roundToInt() else currentPageIndex
+        }
+    }
+
     val readingProgress by remember {
         derivedStateOf {
-            val total = state.images.size
-            if (total == 0) 0f else (listState.firstVisibleItemIndex + 1).toFloat() / total
+            if (totalPages == 0) 0f else (displayedPageIndex + 1).toFloat() / totalPages.toFloat()
         }
     }
+
+    val prevEp = viewModel.prevEpisode()
+    val nextEp = viewModel.nextEpisode()
 
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .background(Color.Black),
+            .background(Color.Black)
+            .onSizeChanged { containerSize = it }
+            // Two-finger pinch zoom & zoomed single-finger pan (does not consume 1x scroll gestures!)
+            .pointerInput(Unit) {
+                awaitEachGesture {
+                    awaitFirstDown(requireUnconsumed = false)
+                    do {
+                        val event = awaitPointerEvent()
+                        val pointerCount = event.changes.count { it.pressed }
+                        if (pointerCount >= 2 || zoomScale > 1.01f) {
+                            val zoomChange = event.calculateZoom()
+                            val panChange = event.calculatePan()
+                            val newScale = (zoomScale * zoomChange).coerceIn(1f, 3.5f)
+                            if (pointerCount >= 2 || newScale > 1.01f) {
+                                val maxX = (containerSize.width * (newScale - 1f)) / 2f
+                                val maxY = (containerSize.height * (newScale - 1f)) / 2f
+                                zoomScale = newScale
+                                zoomOffset = if (newScale <= 1.01f) {
+                                    Offset.Zero
+                                } else {
+                                    Offset(
+                                        x = (zoomOffset.x + panChange.x).coerceIn(-maxX, maxX),
+                                        y = (zoomOffset.y + panChange.y).coerceIn(-maxY, maxY),
+                                    )
+                                }
+                                if (pointerCount >= 2) {
+                                    event.changes.forEach { if (it.positionChanged()) it.consume() }
+                                }
+                            }
+                        }
+                    } while (event.changes.any { it.pressed })
+                }
+            }
+            // Tap zones + double-tap zoom
+            .pointerInput(readerMode, totalPages, containerSize) {
+                detectTapGestures(
+                    onDoubleTap = {
+                        if (zoomScale > 1.05f) {
+                            zoomScale = 1f
+                            zoomOffset = Offset.Zero
+                        } else {
+                            zoomScale = 2.2f
+                            zoomOffset = Offset.Zero
+                        }
+                    },
+                    onTap = { tapOffset ->
+                        val width = containerSize.width.toFloat().coerceAtLeast(1f)
+                        val relX = tapOffset.x / width
+                        if (readerMode == AppSettings.READER_VERTICAL) {
+                            // Center 60% toggles toolbar — prevents accidental triggers at screen edges
+                            if (relX in 0.2f..0.8f) {
+                                uiVisible = !uiVisible
+                            }
+                        } else {
+                            // Paged mode: left/right 25% turn pages, center 50% toggles toolbar
+                            val isRtl = readerMode == AppSettings.READER_PAGED_RTL
+                            when {
+                                relX < 0.25f -> {
+                                    val delta = if (isRtl) 1 else -1
+                                    val target = (pagerState.currentPage + delta).coerceIn(0, (totalPages - 1).coerceAtLeast(0))
+                                    scope.launch { pagerState.animateScrollToPage(target) }
+                                }
+                                relX > 0.75f -> {
+                                    val delta = if (isRtl) -1 else 1
+                                    val target = (pagerState.currentPage + delta).coerceIn(0, (totalPages - 1).coerceAtLeast(0))
+                                    scope.launch { pagerState.animateScrollToPage(target) }
+                                }
+                                else -> uiVisible = !uiVisible
+                            }
+                        }
+                    },
+                )
+            },
     ) {
         // ---- Content states ------------------------------------------------
         when {
             state.isLoading -> {
-                // 章节信息加载中：不整页遮罩动画，用顶部细进度条 + 轻提示，
-                // 信息到达后图片立即流入（配合详情页预加载，通常瞬间完成）
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
@@ -177,7 +373,8 @@ fun ReaderScreen(
                             text = state.error!!,
                             color = Color.White,
                         )
-                        IconButton(onClick = { viewModel.loadChapter(state.currentEpisodeId) }) {
+                        Spacer(modifier = Modifier.height(12.dp))
+                        TextButton(onClick = { viewModel.loadChapter(state.currentEpisodeId) }) {
                             Text("重试", color = Color.White)
                         }
                     }
@@ -185,47 +382,66 @@ fun ReaderScreen(
             }
 
             else -> {
-                // ---- Comic pages (continuous vertical scroll) ----------------
-                // Each item uses aspectRatio to reserve the correct height
-                // BEFORE the image loads. When the image arrives, only the
-                // content is replaced — the container size stays the same,
-                // so the scroll position never jumps.
-                LazyColumn(
-                    state = listState,
-                    modifier = Modifier.fillMaxSize(),
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .graphicsLayer {
+                            scaleX = zoomScale
+                            scaleY = zoomScale
+                            translationX = zoomOffset.x
+                            translationY = zoomOffset.y
+                        },
                 ) {
-                    items(state.images, key = { imgState ->
-                        when (imgState) {
-                            is ReaderImageState.Loading -> imgState.index
-                            is ReaderImageState.Ready -> imgState.index
-                            is ReaderImageState.Error -> imgState.index
+                    if (readerMode == AppSettings.READER_VERTICAL) {
+                        LazyColumn(
+                            state = listState,
+                            userScrollEnabled = zoomScale <= 1.05f,
+                            modifier = Modifier.fillMaxSize(),
+                        ) {
+                            items(state.images, key = { imgState ->
+                                when (imgState) {
+                                    is ReaderImageState.Loading -> imgState.index
+                                    is ReaderImageState.Ready -> imgState.index
+                                    is ReaderImageState.Error -> imgState.index
+                                }
+                            }) { imgState ->
+                                ReaderPageItem(
+                                    imgState = imgState,
+                                    fillMaxSize = false,
+                                    onRetry = { viewModel.retryImage(it) },
+                                )
+                            }
+
+                            // Seamless chapter footer at end of chapter
+                            if (state.images.isNotEmpty()) {
+                                item(key = "chapter_footer") {
+                                    ChapterEndFooter(
+                                        nextEpisode = nextEp,
+                                        onNextChapter = { viewModel.loadNextChapter() },
+                                        onBack = onBack,
+                                    )
+                                }
+                            }
                         }
-                    }) { imgState ->
-                        when (imgState) {
-                            is ReaderImageState.Loading -> {
-                                LoadingPlaceholder(
-                                    aspectRatio = imgState.aspectRatio,
-                                    onTap = { uiVisible = !uiVisible },
-                                )
-                            }
-                            is ReaderImageState.Ready -> {
-                                AsyncImage(
-                                    model = imgState.path,
-                                    contentDescription = null,
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .aspectRatio(imgState.aspectRatio)
-                                        .clickable(
-                                            interactionSource = remember { MutableInteractionSource() },
-                                            indication = null,
-                                        ) { uiVisible = !uiVisible },
-                                )
-                            }
-                            is ReaderImageState.Error -> {
-                                ErrorPlaceholder(
-                                    message = imgState.message,
-                                    onTap = { uiVisible = !uiVisible },
-                                )
+                    } else {
+                        HorizontalPager(
+                            state = pagerState,
+                            reverseLayout = readerMode == AppSettings.READER_PAGED_RTL,
+                            userScrollEnabled = zoomScale <= 1.05f,
+                            modifier = Modifier.fillMaxSize(),
+                        ) { pageIndex ->
+                            val imgState = state.images.getOrNull(pageIndex)
+                            if (imgState != null) {
+                                Box(
+                                    modifier = Modifier.fillMaxSize(),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    ReaderPageItem(
+                                        imgState = imgState,
+                                        fillMaxSize = true,
+                                        onRetry = { viewModel.retryImage(it) },
+                                    )
+                                }
                             }
                         }
                     }
@@ -241,12 +457,13 @@ fun ReaderScreen(
             modifier = Modifier.align(Alignment.TopCenter),
         ) {
             Surface(
-                color = Color.Black.copy(alpha = 0.7f),
+                color = Color.Black.copy(alpha = 0.82f),
             ) {
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(48.dp),
+                        .padding(top = WindowInsets.statusBars.asPaddingValues().calculateTopPadding())
+                        .height(52.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     IconButton(onClick = onBack) {
@@ -273,25 +490,179 @@ fun ReaderScreen(
                             )
                         }
                     }
+                    IconButton(onClick = { showSettingsSheet = true }) {
+                        Icon(
+                            imageVector = Icons.Filled.Tune,
+                            contentDescription = "阅读设置",
+                            tint = Color.White,
+                        )
+                    }
                 }
             }
         }
 
-        // ---- Bottom reading progress bar (always visible, ultra-thin) ------
-        if (!state.isLoading && state.error == null && state.images.isNotEmpty()) {
+        // ---- Bottom draggable progress bar + controls (when UI visible) ----
+        AnimatedVisibility(
+            visible = uiVisible && !state.isLoading && state.error == null && totalPages > 0,
+            enter = slideInVertically { it } + fadeIn(),
+            exit = slideOutVertically { it } + fadeOut(),
+            modifier = Modifier.align(Alignment.BottomCenter),
+        ) {
+            Surface(
+                color = Color.Black.copy(alpha = 0.85f),
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(
+                            start = 16.dp,
+                            end = 16.dp,
+                            top = 10.dp,
+                            bottom = WindowInsets.navigationBars.asPaddingValues()
+                                .calculateBottomPadding() + 12.dp,
+                        ),
+                ) {
+                    // Page counter + draggable Slider
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            text = "${(displayedPageIndex + 1).coerceIn(1, totalPages)} / $totalPages",
+                            color = Color.White,
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier.width(64.dp),
+                        )
+                        if (totalPages > 1) {
+                            Slider(
+                                value = displayedPageIndex.toFloat().coerceIn(0f, (totalPages - 1).toFloat()),
+                                onValueChange = { value ->
+                                    isDraggingSlider = true
+                                    sliderDragPage = value
+                                },
+                                onValueChangeFinished = {
+                                    val target = sliderDragPage.roundToInt().coerceIn(0, totalPages - 1)
+                                    isDraggingSlider = false
+                                    currentPageIndex = target
+                                    viewModel.updateVisibleIndex(target)
+                                    scope.launch {
+                                        if (readerMode == AppSettings.READER_VERTICAL) {
+                                            listState.scrollToItem(target)
+                                        } else {
+                                            pagerState.scrollToPage(target)
+                                        }
+                                    }
+                                },
+                                valueRange = 0f..(totalPages - 1).toFloat(),
+                                modifier = Modifier.weight(1f),
+                                colors = SliderDefaults.colors(
+                                    thumbColor = Color.White,
+                                    activeTrackColor = Color.White,
+                                    inactiveTrackColor = Color.White.copy(alpha = 0.25f),
+                                ),
+                            )
+                        } else {
+                            Spacer(modifier = Modifier.weight(1f))
+                        }
+                    }
+
+                    Spacer(modifier = Modifier.height(4.dp))
+
+                    // Chapter navigation & quick reading mode switch
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        TextButton(
+                            onClick = { viewModel.loadPrevChapter() },
+                            enabled = prevEp != null,
+                        ) {
+                            Icon(
+                                imageVector = Icons.AutoMirrored.Filled.KeyboardArrowLeft,
+                                contentDescription = null,
+                                tint = if (prevEp != null) Color.White else Color.White.copy(alpha = 0.3f),
+                            )
+                            Text(
+                                text = "上一话",
+                                color = if (prevEp != null) Color.White else Color.White.copy(alpha = 0.3f),
+                            )
+                        }
+
+                        Surface(
+                            onClick = {
+                                val nextMode = when (readerMode) {
+                                    AppSettings.READER_VERTICAL -> AppSettings.READER_PAGED_LTR
+                                    AppSettings.READER_PAGED_LTR -> AppSettings.READER_PAGED_RTL
+                                    else -> AppSettings.READER_VERTICAL
+                                }
+                                AppSettings.readerMode = nextMode
+                            },
+                            shape = RoundedCornerShape(16.dp),
+                            color = Color.White.copy(alpha = 0.14f),
+                        ) {
+                            Text(
+                                text = when (readerMode) {
+                                    AppSettings.READER_VERTICAL -> "竖向条漫"
+                                    AppSettings.READER_PAGED_LTR -> "左→右翻页"
+                                    else -> "右→左日漫"
+                                },
+                                color = Color.White,
+                                style = MaterialTheme.typography.labelMedium,
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                            )
+                        }
+
+                        TextButton(
+                            onClick = { viewModel.loadNextChapter() },
+                            enabled = nextEp != null,
+                        ) {
+                            Text(
+                                text = "下一话",
+                                color = if (nextEp != null) Color.White else Color.White.copy(alpha = 0.3f),
+                            )
+                            Icon(
+                                imageVector = Icons.AutoMirrored.Filled.KeyboardArrowRight,
+                                contentDescription = null,
+                                tint = if (nextEp != null) Color.White else Color.White.copy(alpha = 0.3f),
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        // ---- Always-visible subtle progress bar + corner page pill when UI hidden ----
+        if (!uiVisible && !state.isLoading && state.error == null && totalPages > 0) {
+            Surface(
+                shape = RoundedCornerShape(12.dp),
+                color = Color.Black.copy(alpha = 0.55f),
+                modifier = Modifier
+                    .align(Alignment.BottomEnd)
+                    .padding(end = 12.dp, bottom = 14.dp),
+            ) {
+                Text(
+                    text = "${(displayedPageIndex + 1).coerceIn(1, totalPages)}/$totalPages",
+                    color = Color.White.copy(alpha = 0.85f),
+                    style = MaterialTheme.typography.labelSmall,
+                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                )
+            }
             LinearProgressIndicator(
                 progress = { readingProgress },
                 modifier = Modifier
                     .align(Alignment.BottomCenter)
                     .fillMaxWidth()
-                    .height(4.dp),
-                color = Color(0xFF000000),
-                trackColor = Color.White.copy(alpha = 0.12f),
+                    .height(3.dp),
+                color = Color.White.copy(alpha = 0.85f),
+                trackColor = Color.White.copy(alpha = 0.16f),
                 gapSize = 0.dp,
                 drawStopIndicator = {},
             )
         }
     }
+
     if (showChapterSheet) {
         ChapterSelectorSheet(
             episodes = state.episodes,
@@ -300,55 +671,253 @@ fun ReaderScreen(
             onSelect = { ep ->
                 showChapterSheet = false
                 if (ep.id != state.currentEpisodeId) {
-                    viewModel.loadChapter(ep.id)
+                    viewModel.loadChapter(ep.id, resumeSavedPage = false)
                 }
             },
         )
     }
-}
 
-/** Loading placeholder shown while an image is being downloaded.
- *  Uses [aspectRatio] to match the final image height exactly. */
-@Composable
-private fun LoadingPlaceholder(aspectRatio: Float, onTap: () -> Unit) {
-    Box(
-        modifier = Modifier
-            .fillMaxWidth()
-            .aspectRatio(aspectRatio)
-            .background(Color(0xFF1A1A1A))
-            .clickable(
-                interactionSource = remember { MutableInteractionSource() },
-                indication = null,
-            ) { onTap() },
-        contentAlignment = Alignment.Center,
-    ) {
-        CircularProgressIndicator(
-            color = Color.White.copy(alpha = 0.4f),
-            strokeWidth = 2.dp,
-            modifier = Modifier.size(28.dp),
+    if (showSettingsSheet) {
+        ReaderSettingsSheet(
+            readerMode = readerMode,
+            keepScreenOn = keepScreenOn,
+            volumeKeyNav = volumeKeyNav,
+            onSelectMode = { AppSettings.readerMode = it },
+            onToggleKeepScreenOn = {
+                keepScreenOn = it
+                AppSettings.readerKeepScreenOn = it
+            },
+            onToggleVolumeKeyNav = {
+                volumeKeyNav = it
+                AppSettings.readerVolumeKeyNav = it
+            },
+            onDismiss = { showSettingsSheet = false },
         )
     }
 }
 
-/** Error placeholder shown when an image fails to load. */
 @Composable
-private fun ErrorPlaceholder(message: String, onTap: () -> Unit) {
-    Box(
+private fun ReaderPageItem(
+    imgState: ReaderImageState,
+    fillMaxSize: Boolean,
+    onRetry: (Int) -> Unit,
+) {
+    when (imgState) {
+        is ReaderImageState.Loading -> {
+            Box(
+                modifier = (if (fillMaxSize) Modifier.fillMaxSize() else Modifier
+                    .fillMaxWidth()
+                    .aspectRatio(imgState.aspectRatio))
+                    .background(Color(0xFF141414)),
+                contentAlignment = Alignment.Center,
+            ) {
+                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    CircularProgressIndicator(
+                        color = Color.White.copy(alpha = 0.5f),
+                        strokeWidth = 2.dp,
+                        modifier = Modifier.size(28.dp),
+                    )
+                    Spacer(modifier = Modifier.height(6.dp))
+                    Text(
+                        text = "${imgState.index + 1}",
+                        color = Color.White.copy(alpha = 0.35f),
+                        style = MaterialTheme.typography.labelSmall,
+                    )
+                }
+            }
+        }
+
+        is ReaderImageState.Ready -> {
+            AsyncImage(
+                model = imgState.path,
+                contentDescription = null,
+                contentScale = if (fillMaxSize) ContentScale.Fit else ContentScale.FillWidth,
+                modifier = if (fillMaxSize) {
+                    Modifier.fillMaxSize()
+                } else {
+                    Modifier
+                        .fillMaxWidth()
+                        .aspectRatio(imgState.aspectRatio)
+                },
+            )
+        }
+
+        is ReaderImageState.Error -> {
+            Box(
+                modifier = (if (fillMaxSize) Modifier.fillMaxSize() else Modifier
+                    .fillMaxWidth()
+                    .height(220.dp))
+                    .background(Color(0xFF1A1A1A))
+                    .clickable { onRetry(imgState.index) },
+                contentAlignment = Alignment.Center,
+            ) {
+                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    Icon(
+                        imageVector = Icons.Filled.Refresh,
+                        contentDescription = "重试",
+                        tint = Color.White.copy(alpha = 0.7f),
+                        modifier = Modifier.size(28.dp),
+                    )
+                    Spacer(modifier = Modifier.height(8.dp))
+                    Text(
+                        text = "第 ${imgState.index + 1} 页加载失败，点击重试",
+                        color = Color.White.copy(alpha = 0.75f),
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ChapterEndFooter(
+    nextEpisode: Episode?,
+    onNextChapter: () -> Unit,
+    onBack: () -> Unit,
+) {
+    Column(
         modifier = Modifier
             .fillMaxWidth()
-            .height(200.dp)
-            .background(Color(0xFF1A1A1A))
-            .clickable(
-                interactionSource = remember { MutableInteractionSource() },
-                indication = null,
-            ) { onTap() },
-        contentAlignment = Alignment.Center,
+            .background(Color(0xFF111111))
+            .padding(horizontal = 24.dp, vertical = 32.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
     ) {
         Text(
-            text = message,
-            color = Color.White.copy(alpha = 0.5f),
-            style = MaterialTheme.typography.bodySmall,
+            text = if (nextEpisode != null) "本章已结束" else "已读完最后一章",
+            color = Color.White.copy(alpha = 0.65f),
+            style = MaterialTheme.typography.bodyMedium,
         )
+        Spacer(modifier = Modifier.height(14.dp))
+        if (nextEpisode != null) {
+            Button(
+                onClick = onNextChapter,
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = Color.White,
+                    contentColor = Color.Black,
+                ),
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Text(
+                    text = "下一话：${nextEpisode.title.ifBlank { "第 ${nextEpisode.index} 话" }}",
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        } else {
+            TextButton(onClick = onBack) {
+                Text("返回详情页", color = Color.White)
+            }
+        }
+        Spacer(modifier = Modifier.height(24.dp))
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun ReaderSettingsSheet(
+    readerMode: String,
+    keepScreenOn: Boolean,
+    volumeKeyNav: Boolean,
+    onSelectMode: (String) -> Unit,
+    onToggleKeepScreenOn: (Boolean) -> Unit,
+    onToggleVolumeKeyNav: (Boolean) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    val darkScheme = darkColorScheme(
+        surface = Color(0xFF171A1C),
+        onSurface = Color(0xFFE6E8E9),
+        surfaceVariant = Color(0xFF22272A),
+        onSurfaceVariant = Color(0xFF9BA3A7),
+        primary = Color.White,
+        onPrimary = Color.Black,
+    )
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheetState,
+        containerColor = darkScheme.surface,
+    ) {
+        MaterialTheme(colorScheme = darkScheme) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(
+                        start = 20.dp,
+                        end = 20.dp,
+                        top = 8.dp,
+                        bottom = WindowInsets.navigationBars.asPaddingValues()
+                            .calculateBottomPadding() + 20.dp,
+                    ),
+            ) {
+                Text(
+                    text = "阅读设置",
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.Bold,
+                    color = MaterialTheme.colorScheme.onSurface,
+                )
+                Spacer(modifier = Modifier.height(16.dp))
+                Text(
+                    text = "阅读方向",
+                    style = MaterialTheme.typography.labelLarge,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Spacer(modifier = Modifier.height(8.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    listOf(
+                        AppSettings.READER_VERTICAL to "竖向条漫",
+                        AppSettings.READER_PAGED_LTR to "左→右翻页",
+                        AppSettings.READER_PAGED_RTL to "右→左日漫",
+                    ).forEach { (key, label) ->
+                        FilterChip(
+                            selected = readerMode == key,
+                            onClick = { onSelectMode(key) },
+                            label = { Text(label) },
+                            colors = FilterChipDefaults.filterChipColors(
+                                selectedContainerColor = Color.White,
+                                selectedLabelColor = Color.Black,
+                            ),
+                        )
+                    }
+                }
+                Spacer(modifier = Modifier.height(16.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("阅读时屏幕常亮", color = MaterialTheme.colorScheme.onSurface)
+                        Text(
+                            "防止阅读期间自动息屏",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    Switch(checked = keepScreenOn, onCheckedChange = onToggleKeepScreenOn)
+                }
+                Spacer(modifier = Modifier.height(12.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("音量键翻页 / 滚动", color = MaterialTheme.colorScheme.onSurface)
+                        Text(
+                            "按音量减向下翻页，按音量加向上翻页",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    Switch(checked = volumeKeyNav, onCheckedChange = onToggleVolumeKeyNav)
+                }
+            }
+        }
     }
 }
 
@@ -363,18 +932,11 @@ private fun ChapterSelectorSheet(
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
 
     val darkScheme = darkColorScheme(
-        // 整体背景：墨青黑
         surface = Color(0xFF171A1C),
         onSurface = Color(0xFFE6E8E9),
-
-        // 次级背景
         surfaceVariant = Color(0xFF22272A),
         onSurfaceVariant = Color(0xFF9BA3A7),
-
-        // 强调色：低饱和灰青
         primary = Color(0xFF8FA3A8),
-
-        // 当前章节背景
         primaryContainer = Color(0xFF354348),
         onPrimaryContainer = Color(0xFFDCE4E6),
     )
@@ -399,7 +961,7 @@ private fun ChapterSelectorSheet(
                     modifier = Modifier.padding(horizontal = 20.dp, vertical = 12.dp),
                 )
 
-                androidx.compose.foundation.lazy.LazyColumn(
+                LazyColumn(
                     modifier = Modifier
                         .fillMaxWidth()
                         .height(
@@ -420,7 +982,7 @@ private fun ChapterSelectorSheet(
                             else
                                 MaterialTheme.colorScheme.surface,
                         ) {
-                            androidx.compose.foundation.layout.Row(
+                            Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .padding(horizontal = 16.dp, vertical = 14.dp),
@@ -460,7 +1022,7 @@ private fun ChapterSelectorSheet(
                     }
                 }
 
-                androidx.compose.foundation.layout.Spacer(modifier = Modifier.height(16.dp))
+                Spacer(modifier = Modifier.height(16.dp))
             }
         }
     }

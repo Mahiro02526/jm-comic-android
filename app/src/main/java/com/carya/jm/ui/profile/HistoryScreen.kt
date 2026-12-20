@@ -1,7 +1,9 @@
 package com.carya.jm.ui.profile
 
+import android.app.Application
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -21,23 +23,31 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.SelectAll
+import androidx.compose.material.icons.outlined.Circle
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -58,8 +68,6 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
-import android.app.Application
-import androidx.compose.ui.platform.LocalContext
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -71,6 +79,8 @@ data class HistoryItem(
     val coverUrl: String,
     val chapterId: String,
     val chapterTitle: String,
+    val pageIndex: Int,
+    val totalPages: Int,
     val lastReadAt: Long,
 ) {
     fun toComicItem() = ComicItem(
@@ -84,6 +94,8 @@ data class HistoryItem(
 data class HistoryUiState(
     val items: List<HistoryItem> = emptyList(),
     val isLoading: Boolean = true,
+    val selectedIds: Set<String> = emptySet(),
+    val isMultiSelectMode: Boolean = false,
 )
 
 class HistoryViewModel(application: Application) : AndroidViewModel(application) {
@@ -93,7 +105,6 @@ class HistoryViewModel(application: Application) : AndroidViewModel(application)
 
     init {
         loadHistory()
-        // 监听历史版本号变化，有新记录时自动刷新
         viewModelScope.launch {
             CacheManager.get().historyVersion.collect {
                 loadHistory()
@@ -108,11 +119,59 @@ class HistoryViewModel(application: Application) : AndroidViewModel(application)
                     jsonToHistoryItem(json)
                 }
             }
-            _state.value = HistoryUiState(items = items, isLoading = false)
+            val validIds = items.map { it.albumId }.toSet()
+            val cur = _state.value
+            val remainingSelected = cur.selectedIds.intersect(validIds)
+            _state.value = cur.copy(
+                items = items,
+                isLoading = false,
+                selectedIds = remainingSelected,
+                isMultiSelectMode = cur.isMultiSelectMode && remainingSelected.isNotEmpty(),
+            )
+        }
+    }
+
+    fun toggleSelection(albumId: String) {
+        val cur = _state.value
+        val next = if (albumId in cur.selectedIds) {
+            cur.selectedIds - albumId
+        } else {
+            cur.selectedIds + albumId
+        }
+        _state.value = cur.copy(
+            selectedIds = next,
+            isMultiSelectMode = next.isNotEmpty(),
+        )
+    }
+
+    fun selectAll() {
+        val cur = _state.value
+        val allIds = cur.items.map { it.albumId }.toSet()
+        val next = if (cur.selectedIds.size == allIds.size) emptySet() else allIds
+        _state.value = cur.copy(
+            selectedIds = next,
+            isMultiSelectMode = next.isNotEmpty(),
+        )
+    }
+
+    fun clearSelection() {
+        _state.value = _state.value.copy(
+            selectedIds = emptySet(),
+            isMultiSelectMode = false,
+        )
+    }
+
+    fun deleteSelected() {
+        val ids = _state.value.selectedIds
+        if (ids.isEmpty()) return
+        clearSelection()
+        viewModelScope.launch(Dispatchers.IO) {
+            CacheManager.get().removeHistoryItems(ids)
         }
     }
 
     fun clearAll() {
+        clearSelection()
         viewModelScope.launch(Dispatchers.IO) {
             CacheManager.get().clearHistory()
         }
@@ -128,6 +187,8 @@ class HistoryViewModel(application: Application) : AndroidViewModel(application)
             coverUrl = json.optString("cover_url"),
             chapterId = json.optString("chapter_id"),
             chapterTitle = json.optString("chapter_title"),
+            pageIndex = json.optInt("page_index", 0),
+            totalPages = json.optInt("total_pages", 0),
             lastReadAt = json.optLong("last_read_at", 0),
         )
     }
@@ -157,9 +218,45 @@ fun HistoryScreen(
     val state by viewModel.state.collectAsState()
     val listState = rememberLazyListState()
     val scope = rememberCoroutineScope()
+    var showClearDialog by remember { mutableStateOf(false) }
+    var showDeleteSelectedDialog by remember { mutableStateOf(false) }
 
     val showBackToTop by remember {
         derivedStateOf { listState.firstVisibleItemIndex > 0 }
+    }
+
+    if (showClearDialog) {
+        AlertDialog(
+            onDismissRequest = { showClearDialog = false },
+            title = { Text("清空观看历史") },
+            text = { Text("确认清空全部观看历史记录吗？") },
+            confirmButton = {
+                TextButton(onClick = {
+                    showClearDialog = false
+                    viewModel.clearAll()
+                }) { Text("清空") }
+            },
+            dismissButton = {
+                TextButton(onClick = { showClearDialog = false }) { Text("取消") }
+            },
+        )
+    }
+
+    if (showDeleteSelectedDialog) {
+        AlertDialog(
+            onDismissRequest = { showDeleteSelectedDialog = false },
+            title = { Text("删除所选历史") },
+            text = { Text("确认删除已选中的 ${state.selectedIds.size} 条历史记录吗？") },
+            confirmButton = {
+                TextButton(onClick = {
+                    showDeleteSelectedDialog = false
+                    viewModel.deleteSelected()
+                }) { Text("删除") }
+            },
+            dismissButton = {
+                TextButton(onClick = { showDeleteSelectedDialog = false }) { Text("取消") }
+            },
+        )
     }
 
     Box(
@@ -181,7 +278,9 @@ fun HistoryScreen(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(4.dp),
                 ) {
-                    IconButton(onClick = onBack) {
+                    IconButton(onClick = {
+                        if (state.isMultiSelectMode) viewModel.clearSelection() else onBack()
+                    }) {
                         Icon(
                             imageVector = Icons.AutoMirrored.Filled.ArrowBack,
                             contentDescription = "返回",
@@ -189,21 +288,42 @@ fun HistoryScreen(
                         )
                     }
                     Text(
-                        text = "观看历史",
+                        text = if (state.isMultiSelectMode) {
+                            "已选 ${state.selectedIds.size} 项"
+                        } else {
+                            "观看历史"
+                        },
                         style = MaterialTheme.typography.titleLarge,
                         fontWeight = FontWeight.Bold,
                         color = MaterialTheme.colorScheme.onBackground,
                     )
                 }
                 if (state.items.isNotEmpty()) {
-                    IconButton(
-                        onClick = { viewModel.clearAll() },
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.Delete,
-                            contentDescription = "清空历史",
-                            tint = MaterialTheme.colorScheme.onBackground,
-                        )
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        if (state.isMultiSelectMode) {
+                            IconButton(onClick = { viewModel.selectAll() }) {
+                                Icon(
+                                    imageVector = Icons.Default.SelectAll,
+                                    contentDescription = "全选",
+                                    tint = MaterialTheme.colorScheme.onBackground,
+                                )
+                            }
+                            IconButton(onClick = { showDeleteSelectedDialog = true }) {
+                                Icon(
+                                    imageVector = Icons.Default.Delete,
+                                    contentDescription = "删除选中",
+                                    tint = MaterialTheme.colorScheme.error,
+                                )
+                            }
+                        } else {
+                            IconButton(onClick = { showClearDialog = true }) {
+                                Icon(
+                                    imageVector = Icons.Default.Delete,
+                                    contentDescription = "清空历史",
+                                    tint = MaterialTheme.colorScheme.onBackground,
+                                )
+                            }
+                        }
                     }
                 }
             }
@@ -227,15 +347,11 @@ fun HistoryScreen(
                         .weight(1f),
                     contentAlignment = Alignment.Center,
                 ) {
-                    Column(
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                    ) {
-                        Text(
-                            text = "暂无观看历史",
-                            style = MaterialTheme.typography.bodyLarge,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                    }
+                    Text(
+                        text = "暂无观看历史",
+                        style = MaterialTheme.typography.bodyLarge,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
                 }
             } else {
                 LazyColumn(
@@ -250,7 +366,16 @@ fun HistoryScreen(
                     ) { item ->
                         HistoryRowItem(
                             item = item,
-                            onClick = { onComicClick(item.toComicItem()) },
+                            isSelected = item.albumId in state.selectedIds,
+                            isMultiSelectMode = state.isMultiSelectMode,
+                            onClick = {
+                                if (state.isMultiSelectMode) {
+                                    viewModel.toggleSelection(item.albumId)
+                                } else {
+                                    onComicClick(item.toComicItem())
+                                }
+                            },
+                            onLongClick = { viewModel.toggleSelection(item.albumId) },
                         )
                     }
 
@@ -273,78 +398,113 @@ fun HistoryScreen(
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun HistoryRowItem(
     item: HistoryItem,
+    isSelected: Boolean,
+    isMultiSelectMode: Boolean,
     onClick: () -> Unit,
+    onLongClick: () -> Unit,
 ) {
-    Row(
+    Surface(
+        color = if (isSelected) {
+            MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.45f)
+        } else {
+            MaterialTheme.colorScheme.background
+        },
         modifier = Modifier
             .fillMaxWidth()
-            .clickable(onClick = onClick)
-            .padding(horizontal = 20.dp, vertical = 10.dp),
-        verticalAlignment = Alignment.CenterVertically,
+            .combinedClickable(
+                onClick = onClick,
+                onLongClick = onLongClick,
+            ),
     ) {
-        Box(
+        Row(
             modifier = Modifier
-                .width(72.dp)
-                .aspectRatio(0.75f)
-                .clip(RoundedCornerShape(8.dp))
-                .background(MaterialTheme.colorScheme.surfaceVariant),
-            contentAlignment = Alignment.Center,
+                .fillMaxWidth()
+                .padding(horizontal = 20.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
         ) {
-            if (item.coverUrl.isNotBlank()) {
-                AsyncImage(
-                    model = ImageRequest.Builder(LocalContext.current)
-                        .data(item.coverUrl)
-                        .crossfade(true)
-                        .build(),
-                    contentDescription = item.title,
-                    modifier = Modifier.fillMaxSize(),
+            if (isMultiSelectMode) {
+                Icon(
+                    imageVector = if (isSelected) Icons.Default.CheckCircle else Icons.Outlined.Circle,
+                    contentDescription = null,
+                    tint = if (isSelected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.size(20.dp),
                 )
+                Spacer(modifier = Modifier.width(10.dp))
             }
-        }
 
-        Spacer(modifier = Modifier.width(14.dp))
+            Box(
+                modifier = Modifier
+                    .width(72.dp)
+                    .aspectRatio(0.75f)
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(MaterialTheme.colorScheme.surfaceVariant),
+                contentAlignment = Alignment.Center,
+            ) {
+                if (item.coverUrl.isNotBlank()) {
+                    AsyncImage(
+                        model = ImageRequest.Builder(LocalContext.current)
+                            .data(item.coverUrl)
+                            .crossfade(true)
+                            .build(),
+                        contentDescription = item.title,
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier.fillMaxSize(),
+                    )
+                }
+            }
 
-        Column(
-            modifier = Modifier.weight(1f),
-        ) {
-            Text(
-                text = item.title,
-                style = MaterialTheme.typography.titleSmall,
-                fontWeight = FontWeight.Bold,
-                color = MaterialTheme.colorScheme.onSurface,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
+            Spacer(modifier = Modifier.width(14.dp))
 
-            if (item.author.isNotBlank()) {
-                Spacer(modifier = Modifier.height(2.dp))
+            Column(modifier = Modifier.weight(1f)) {
                 Text(
-                    text = item.author,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    text = item.title,
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.Bold,
+                    color = MaterialTheme.colorScheme.onSurface,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
+
+                if (item.author.isNotBlank()) {
+                    Spacer(modifier = Modifier.height(2.dp))
+                    Text(
+                        text = item.author,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+
+                Spacer(modifier = Modifier.height(4.dp))
+                val progressText = buildString {
+                    append("看到: ")
+                    append(item.chapterTitle.ifBlank { "第1话" })
+                    if (item.totalPages > 0) {
+                        append(" · 第 ${item.pageIndex + 1}/${item.totalPages} 页")
+                    } else if (item.pageIndex > 0) {
+                        append(" · 第 ${item.pageIndex + 1} 页")
+                    }
+                }
+                Text(
+                    text = progressText,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.primary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+
+                Spacer(modifier = Modifier.height(2.dp))
+                Text(
+                    text = formatReadTime(item.lastReadAt),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
             }
-
-            Spacer(modifier = Modifier.height(4.dp))
-            Text(
-                text = "看到: ${item.chapterTitle}",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.primary,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
-
-            Spacer(modifier = Modifier.height(2.dp))
-            Text(
-                text = formatReadTime(item.lastReadAt),
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
         }
     }
 }

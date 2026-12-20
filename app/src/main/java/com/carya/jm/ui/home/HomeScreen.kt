@@ -1,9 +1,13 @@
 package com.carya.jm.ui.home
 
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -13,9 +17,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
-import androidx.compose.foundation.clickable
-import androidx.compose.foundation.layout.FlowRow
-import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.GridItemSpan
@@ -28,6 +30,8 @@ import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.LocalFireDepartment
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material3.Button
@@ -39,6 +43,7 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -57,6 +62,7 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.viewmodel.compose.viewModel
+import com.carya.jm.data.settings.AppSettings
 import com.carya.jm.ui.components.BackToTopButton
 import com.carya.jm.ui.components.ComicCard
 import com.carya.jm.ui.components.PreloadCovers
@@ -68,38 +74,51 @@ fun HomeScreen(
     onComicClick: (com.carya.jm.data.model.ComicItem) -> Unit,
     modifier: Modifier = Modifier,
     viewModel: HomeViewModel = viewModel(),
-    title: String = "JM Comic",
+    title: String = "YOMII",
     showFilters: Boolean = true,
     onBack: (() -> Unit)? = null,
     onSearchClick: (() -> Unit)? = null,
     searchMode: Boolean = false,
+    initialSearchQuery: String = "",
+    initialSearchMainTag: Int = 0,
     searchHistory: List<String> = emptyList(),
     onClearHistory: () -> Unit = {},
     onSearchSubmit: (String) -> Unit = {},
 ) {
     val state by viewModel.state.collectAsState()
+    val gridColumns by AppSettings.gridColumnsFlow.collectAsState()
     val gridState = rememberLazyGridState()
     val scope = rememberCoroutineScope()
 
-    // Preload covers for items below the viewport (6 items ahead)
+    var searchText by rememberSaveable { mutableStateOf(initialSearchQuery) }
+
+    // If navigated to SearchScreen from a clickable Tag or Author, trigger search immediately
+    LaunchedEffect(searchMode, initialSearchQuery, initialSearchMainTag) {
+        if (searchMode) {
+            viewModel.loadWeeklyMustWatch()
+            if (initialSearchQuery.isNotBlank() && !state.hasSearched) {
+                searchText = initialSearchQuery
+                viewModel.searchByKeyword(initialSearchQuery, mainTag = initialSearchMainTag)
+                onSearchSubmit(initialSearchQuery.trim())
+            }
+        }
+    }
+
     val coverUrls = remember(state.items) { state.items.map { it.coverUrl } }
     PreloadCovers(
         gridState = gridState,
         coverUrls = coverUrls,
         headerCount = if (showFilters) 3 else 1,
+        columns = gridColumns,
     )
 
-    // 搜索框文本（仅 searchMode 使用，跨重组/返回保留）
-    var searchText by rememberSaveable { mutableStateOf("") }
-
     val doSearch = {
-        viewModel.searchByKeyword(searchText)
+        viewModel.searchByKeyword(searchText, mainTag = 0)
         if (searchText.isNotBlank()) {
             onSearchSubmit(searchText.trim())
         }
     }
 
-    // --- Infinite scroll: trigger loadMore when near the bottom ---
     val shouldLoadMore by remember {
         derivedStateOf {
             if (state.items.isEmpty() || state.isLoading || state.isLoadingMore || !state.hasMore) {
@@ -118,7 +137,6 @@ fun HomeScreen(
         }
     }
 
-    // --- Back-to-top visibility: shown once scrolled past the first row ---
     val showBackToTop by remember {
         derivedStateOf { gridState.firstVisibleItemIndex > 0 }
     }
@@ -128,67 +146,59 @@ fun HomeScreen(
             .fillMaxSize()
             .background(MaterialTheme.colorScheme.background),
     ) {
-        // --- Grid with header (title / search bar + filters) as spanning items ---
         LazyVerticalGrid(
-            columns = GridCells.Fixed(2),
+            columns = GridCells.Fixed(gridColumns),
             state = gridState,
             modifier = Modifier.fillMaxSize(),
             contentPadding = PaddingValues(
-                horizontal = 20.dp,
+                horizontal = if (gridColumns >= 3) 14.dp else 18.dp,
                 vertical = 8.dp,
             ),
-            horizontalArrangement = Arrangement.spacedBy(12.dp),
-            verticalArrangement = Arrangement.spacedBy(16.dp),
+            horizontalArrangement = Arrangement.spacedBy(if (gridColumns >= 3) 8.dp else 12.dp),
+            verticalArrangement = Arrangement.spacedBy(if (gridColumns >= 3) 12.dp else 14.dp),
         ) {
-            // Header: search bar (search mode) or back button + title + actions
+            // Header
             item(span = { GridItemSpan(maxLineSpan) }) {
                 if (searchMode) {
                     SearchBarHeader(
                         text = searchText,
                         onTextChange = { searchText = it },
                         onSearch = doSearch,
+                        onClear = { searchText = "" },
                         onBack = onBack,
                     )
                 } else {
-                    Row(
+                    Column(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .statusBarsPadding()
-                            .padding(vertical = 12.dp),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically,
+                            .statusBarsPadding(),
                     ) {
                         Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(4.dp),
-                        ) {
-                            if (onBack != null) {
-                                IconButton(onClick = onBack) {
-                                    Icon(
-                                        imageVector = Icons.AutoMirrored.Filled.ArrowBack,
-                                        contentDescription = "返回",
-                                        tint = MaterialTheme.colorScheme.onBackground,
-                                    )
-                                }
-                            }
-                            Text(
-                                text = title,
-                                style = MaterialTheme.typography.titleLarge,
-                                fontWeight = FontWeight.Bold,
-                                color = MaterialTheme.colorScheme.onBackground,
-                            )
-                        }
-                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(top = 10.dp, bottom = 6.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
-                            if (onSearchClick != null) {
-                                IconButton(onClick = onSearchClick) {
-                                    Icon(
-                                        imageVector = Icons.Default.Search,
-                                        contentDescription = "搜索",
-                                        tint = MaterialTheme.colorScheme.onBackground,
-                                    )
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                            ) {
+                                if (onBack != null) {
+                                    IconButton(onClick = onBack) {
+                                        Icon(
+                                            imageVector = Icons.AutoMirrored.Filled.ArrowBack,
+                                            contentDescription = "返回",
+                                            tint = MaterialTheme.colorScheme.onBackground,
+                                        )
+                                    }
                                 }
+                                Text(
+                                    text = title,
+                                    style = MaterialTheme.typography.headlineSmall,
+                                    fontWeight = FontWeight.Bold,
+                                    color = MaterialTheme.colorScheme.onBackground,
+                                )
                             }
                             IconButton(
                                 onClick = { viewModel.refresh() },
@@ -196,10 +206,72 @@ fun HomeScreen(
                             ) {
                                 Icon(
                                     imageVector = Icons.Default.Refresh,
-                                    contentDescription = "换一批",
+                                    contentDescription = "刷新",
                                     tint = MaterialTheme.colorScheme.onBackground,
                                 )
                             }
+                        }
+
+                        // Sleek frosted search-bar pill on Home page
+                        if (onSearchClick != null) {
+                            Surface(
+                                onClick = onSearchClick,
+                                shape = RoundedCornerShape(24.dp),
+                                color = MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.78f),
+                                border = BorderStroke(
+                                    0.5.dp,
+                                    MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f),
+                                ),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(bottom = 8.dp),
+                            ) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 16.dp, vertical = 11.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.Search,
+                                        contentDescription = "搜索",
+                                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.size(18.dp),
+                                    )
+                                    Spacer(modifier = Modifier.width(10.dp))
+                                    Text(
+                                        text = "搜索漫画、作者、标签、车号或每周必看…",
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 1,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Search result sorting chips (when searching)
+            if (searchMode && state.hasSearched) {
+                item(span = { GridItemSpan(maxLineSpan) }) {
+                    LazyRow(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(bottom = 4.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        items(SEARCH_SORT_OPTIONS) { opt ->
+                            FilterChip(
+                                selected = state.orderBy == opt.key,
+                                onClick = { viewModel.setSearchOrderBy(opt.key) },
+                                label = { Text(opt.label) },
+                                shape = RoundedCornerShape(20.dp),
+                                colors = FilterChipDefaults.filterChipColors(
+                                    selectedContainerColor = MaterialTheme.colorScheme.primary,
+                                    selectedLabelColor = MaterialTheme.colorScheme.onPrimary,
+                                ),
+                            )
                         }
                     }
                 }
@@ -230,7 +302,6 @@ fun HomeScreen(
                 // Category filter chips
                 item(span = { GridItemSpan(maxLineSpan) }) {
                     Column {
-                        Spacer(modifier = Modifier.height(8.dp))
                         LazyRow(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -248,7 +319,7 @@ fun HomeScreen(
                                 )
                             }
                         }
-                        Spacer(modifier = Modifier.height(8.dp))
+                        Spacer(modifier = Modifier.height(4.dp))
                     }
                 }
             }
@@ -293,10 +364,10 @@ fun HomeScreen(
                 }
             }
 
-            // --- Search empty state ---
+            // --- Search landing state: Search History + Must-Watch of the Week ---
             if (searchMode && !state.isLoading && state.items.isEmpty() && state.error == null) {
-                item(span = { GridItemSpan(maxLineSpan) }) {
-                    if (state.hasSearched) {
+                if (state.hasSearched) {
+                    item(span = { GridItemSpan(maxLineSpan) }) {
                         Box(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -310,69 +381,136 @@ fun HomeScreen(
                                 textAlign = TextAlign.Center,
                             )
                         }
-                    } else if (searchHistory.isNotEmpty()) {
-                        Column(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(top = 16.dp),
-                        ) {
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically,
+                    }
+                } else {
+                    // 1. Search History
+                    if (searchHistory.isNotEmpty()) {
+                        item(span = { GridItemSpan(maxLineSpan) }) {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(top = 8.dp, bottom = 8.dp),
                             ) {
-                                Text(
-                                    text = "搜索历史",
-                                    style = MaterialTheme.typography.labelLarge,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                )
-                                Text(
-                                    text = "清除",
-                                    style = MaterialTheme.typography.labelMedium,
-                                    color = MaterialTheme.colorScheme.primary,
-                                    modifier = Modifier.clickable { onClearHistory() },
-                                )
-                            }
-                            Spacer(modifier = Modifier.height(8.dp))
-                            FlowRow(
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                verticalArrangement = Arrangement.spacedBy(4.dp),
-                            ) {
-                                searchHistory.forEach { keyword ->
-                                    FilterChip(
-                                        selected = false,
-                                        onClick = {
-                                            searchText = keyword
-                                            viewModel.searchByKeyword(keyword)
-                                            onSearchSubmit(keyword)
-                                        },
-                                        label = {
-                                            Text(
-                                                text = keyword,
-                                                style = MaterialTheme.typography.bodySmall,
-                                                maxLines = 1,
-                                            )
-                                        },
-                                        colors = FilterChipDefaults.filterChipColors(
-                                            containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
-                                            labelColor = MaterialTheme.colorScheme.onSurface,
-                                        ),
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Text(
+                                        text = "搜索历史",
+                                        style = MaterialTheme.typography.titleSmall,
+                                        fontWeight = FontWeight.Bold,
+                                        color = MaterialTheme.colorScheme.onSurface,
                                     )
+                                    Text(
+                                        text = "清除",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = MaterialTheme.colorScheme.primary,
+                                        modifier = Modifier.clickable { onClearHistory() },
+                                    )
+                                }
+                                Spacer(modifier = Modifier.height(8.dp))
+                                FlowRow(
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                                ) {
+                                    searchHistory.forEach { keyword ->
+                                        FilterChip(
+                                            selected = false,
+                                            onClick = {
+                                                searchText = keyword
+                                                viewModel.searchByKeyword(keyword)
+                                                onSearchSubmit(keyword)
+                                            },
+                                            label = {
+                                                Text(
+                                                    text = keyword,
+                                                    style = MaterialTheme.typography.bodySmall,
+                                                    maxLines = 1,
+                                                )
+                                            },
+                                            colors = FilterChipDefaults.filterChipColors(
+                                                containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+                                                labelColor = MaterialTheme.colorScheme.onSurface,
+                                            ),
+                                        )
+                                    }
                                 }
                             }
                         }
-                    } else {
-                        Box(
+                    }
+
+                    // 2. Must-Watch of the Week (每周必看)
+                    item(span = { GridItemSpan(maxLineSpan) }) {
+                        Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .height(240.dp),
-                            contentAlignment = Alignment.Center,
+                                .padding(top = 12.dp, bottom = 4.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
                         ) {
-                            Text(
-                                text = "输入关键词开始搜索",
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                textAlign = TextAlign.Center,
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Icon(
+                                    imageVector = Icons.Filled.LocalFireDepartment,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.size(20.dp),
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text(
+                                    text = "每周必看",
+                                    style = MaterialTheme.typography.titleMedium,
+                                    fontWeight = FontWeight.Bold,
+                                    color = MaterialTheme.colorScheme.onBackground,
+                                )
+                                if (state.weeklyTitle.isNotBlank() && state.weeklyTitle != "每周必看") {
+                                    Spacer(modifier = Modifier.width(8.dp))
+                                    Text(
+                                        text = state.weeklyTitle,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                }
+                            }
+                            IconButton(
+                                onClick = { viewModel.loadWeeklyMustWatch(force = true) },
+                                enabled = !state.isWeeklyLoading,
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Refresh,
+                                    contentDescription = "刷新每周必看",
+                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.size(18.dp),
+                                )
+                            }
+                        }
+                    }
+
+                    if (state.isWeeklyLoading && state.weeklyItems.isEmpty()) {
+                        item(span = { GridItemSpan(maxLineSpan) }) {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(140.dp),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(26.dp),
+                                    strokeWidth = 2.dp,
+                                )
+                            }
+                        }
+                    } else if (state.weeklyItems.isNotEmpty()) {
+                        items(
+                            items = state.weeklyItems,
+                            key = { "weekly_${it.id}" },
+                        ) { item ->
+                            ComicCard(
+                                title = item.title,
+                                author = item.author,
+                                coverUrl = item.coverUrl,
+                                onClick = { onComicClick(item) },
+                                columns = gridColumns,
                             )
                         }
                     }
@@ -389,6 +527,7 @@ fun HomeScreen(
                     author = item.author,
                     coverUrl = item.coverUrl,
                     onClick = { onComicClick(item) },
+                    columns = gridColumns,
                 )
             }
 
@@ -425,7 +564,6 @@ fun HomeScreen(
             }
         }
 
-        // --- Back-to-top floating button ---
         BackToTopButton(
             visible = showBackToTop,
             onClick = {
@@ -438,12 +576,12 @@ fun HomeScreen(
     }
 }
 
-/** 搜索页顶部搜索栏：返回按钮 + 圆角输入框（回车/按钮触发搜索）。 */
 @Composable
 private fun SearchBarHeader(
     text: String,
     onTextChange: (String) -> Unit,
     onSearch: () -> Unit,
+    onClear: () -> Unit,
     onBack: (() -> Unit)?,
 ) {
     Row(
@@ -470,7 +608,7 @@ private fun SearchBarHeader(
                 .padding(end = 4.dp),
             placeholder = {
                 Text(
-                    text = "搜索漫画名称 / 作者 / 标签",
+                    text = "搜索漫画名称 / 作者 / 标签 / 车号",
                     style = MaterialTheme.typography.bodyMedium,
                 )
             },
@@ -479,12 +617,24 @@ private fun SearchBarHeader(
             keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
             keyboardActions = KeyboardActions(onSearch = { onSearch() }),
             trailingIcon = {
-                IconButton(onClick = onSearch) {
-                    Icon(
-                        imageVector = Icons.Default.Search,
-                        contentDescription = "搜索",
-                        tint = MaterialTheme.colorScheme.primary,
-                    )
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    if (text.isNotEmpty()) {
+                        IconButton(onClick = onClear) {
+                            Icon(
+                                imageVector = Icons.Default.Close,
+                                contentDescription = "清除",
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.size(18.dp),
+                            )
+                        }
+                    }
+                    IconButton(onClick = onSearch) {
+                        Icon(
+                            imageVector = Icons.Default.Search,
+                            contentDescription = "搜索",
+                            tint = MaterialTheme.colorScheme.primary,
+                        )
+                    }
                 }
             },
             colors = OutlinedTextFieldDefaults.colors(

@@ -29,6 +29,14 @@ data class ComicDetail(
     val updateDate: String,
     val coverUrl: String,
     val episodes: List<Episode>,
+    val likes: String = "",
+    val views: String = "",
+)
+
+/** A user favorites folder returned by favorite_folder. */
+data class FavoriteFolder(
+    val id: String,
+    val name: String,
 )
 
 /** A single downloaded image with its scramble strip count. */
@@ -90,6 +98,17 @@ fun parseComicItems(response: JSONObject): List<ComicItem> {
     }
 }
 
+/** Parse a list of favorite folders from a favorite_folder response. */
+fun parseFavoriteFolders(response: JSONObject): List<FavoriteFolder> {
+    val arr = response.optJSONArray("folders") ?: return emptyList()
+    return (0 until arr.length()).mapNotNull { i ->
+        val obj = arr.optJSONObject(i) ?: return@mapNotNull null
+        val id = obj.optString("id", "").trim()
+        val name = obj.optString("name", "").trim()
+        if (id.isNotEmpty() && name.isNotEmpty()) FavoriteFolder(id, name) else null
+    }
+}
+
 /** Parse album detail from a get_album_detail response. */
 fun parseComicDetail(response: JSONObject): ComicDetail? {
     val album = response.optJSONObject("album") ?: return null
@@ -125,6 +144,8 @@ fun parseComicDetail(response: JSONObject): ComicDetail? {
         updateDate = album.optString("update_date", ""),
         coverUrl = album.optString("cover_url", ""),
         episodes = episodes,
+        likes = album.optString("likes", ""),
+        views = album.optString("views", ""),
     )
 }
 

@@ -5,6 +5,7 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
@@ -19,6 +20,7 @@ import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Category
 import androidx.compose.material.icons.filled.Home
@@ -53,11 +55,11 @@ import androidx.navigation.compose.rememberNavController
 import androidx.navigation.navArgument
 import com.carya.jm.data.model.ComicItem
 import com.carya.jm.data.model.Episode
+import com.carya.jm.ui.about.AboutScreen
 import com.carya.jm.ui.auth.AuthViewModel
 import com.carya.jm.ui.category.CategoryDetailScreen
 import com.carya.jm.ui.category.CategoryScreen
 import com.carya.jm.ui.detail.ComicDetailScreen
-import com.carya.jm.ui.about.AboutScreen
 import com.carya.jm.ui.home.HomeScreen
 import com.carya.jm.ui.profile.ProfileScreen
 import com.carya.jm.ui.profile.ProfileViewModel
@@ -72,6 +74,12 @@ object ComicDetailNav {
 /** 临时持有从详情页传给阅读器的章节列表。 */
 object ReaderNav {
     var pendingEpisodes: List<Episode>? = null
+}
+
+/** 临时持有从详情页点击标签/作者跳转搜索页的参数。 */
+object SearchNav {
+    var pendingQuery: String = ""
+    var pendingMainTag: Int = 0
 }
 
 private object Routes {
@@ -116,15 +124,12 @@ fun AppNavigation() {
     NavHost(
         navController = navController,
         startDestination = Routes.MAIN,
-        // 前进：新页面从右侧滑入，当前页微向左移
         enterTransition = {
             slideInHorizontally(tween(250)) { fullWidth -> fullWidth }
         },
         exitTransition = {
             slideOutHorizontally(tween(250)) { fullWidth -> -fullWidth / 4 }
         },
-        // 返回：当前页向右滑出 + 渐隐，滑动开始即暴露上一页并可交互；
-        //       上一页同时淡入，视觉上是渐隐过渡效果
         popExitTransition = {
             slideOutHorizontally(tween(220)) { fullWidth -> fullWidth } +
                 fadeOut(tween(220))
@@ -144,6 +149,8 @@ fun AppNavigation() {
                     navController.navigate(Routes.LOGIN)
                 },
                 onSearchClick = {
+                    SearchNav.pendingQuery = ""
+                    SearchNav.pendingMainTag = 0
                     navController.navigate(Routes.SEARCH)
                 },
                 onCategoryClick = { label ->
@@ -174,7 +181,7 @@ fun AppNavigation() {
         ) { backStackEntry ->
             val albumId = backStackEntry.arguments?.getString("albumId").orEmpty()
             val comicItem = ComicDetailNav.pendingItem?.also {
-                ComicDetailNav.pendingItem = null  // 消费后清除
+                ComicDetailNav.pendingItem = null
             }
             ComicDetailScreen(
                 albumId = albumId,
@@ -183,6 +190,16 @@ fun AppNavigation() {
                 onReadChapter = { photoId, episodes ->
                     ReaderNav.pendingEpisodes = episodes
                     navController.navigate(Routes.reader(albumId, photoId))
+                },
+                onTagClick = { tag ->
+                    SearchNav.pendingQuery = tag
+                    SearchNav.pendingMainTag = 3
+                    navController.navigate(Routes.SEARCH)
+                },
+                onAuthorClick = { author ->
+                    SearchNav.pendingQuery = author
+                    SearchNav.pendingMainTag = 2
+                    navController.navigate(Routes.SEARCH)
                 },
             )
         }
@@ -202,7 +219,7 @@ fun AppNavigation() {
             val albumId = backStackEntry.arguments?.getString("albumId").orEmpty()
             val photoId = backStackEntry.arguments?.getString("photoId").orEmpty()
             val episodes = ReaderNav.pendingEpisodes?.also {
-                ReaderNav.pendingEpisodes = null  // 消费后清除
+                ReaderNav.pendingEpisodes = null
             }
             com.carya.jm.ui.reader.ReaderScreen(
                 albumId = albumId,
@@ -212,12 +229,20 @@ fun AppNavigation() {
             )
         }
         composable(Routes.SEARCH) {
+            val initialQuery = remember {
+                SearchNav.pendingQuery.also { SearchNav.pendingQuery = "" }
+            }
+            val initialMainTag = remember {
+                SearchNav.pendingMainTag.also { SearchNav.pendingMainTag = 0 }
+            }
             com.carya.jm.ui.search.SearchScreen(
                 onComicClick = { item ->
                     ComicDetailNav.pendingItem = item
                     navController.navigate(Routes.detail(item.id))
                 },
                 onBack = { navController.popBackStack() },
+                initialQuery = initialQuery,
+                initialMainTag = initialMainTag,
             )
         }
         composable(Routes.FAVORITES) {
@@ -295,7 +320,6 @@ private fun MainScreen(
     val authState by authViewModel.state.collectAsState()
     val profileViewModel: ProfileViewModel = viewModel()
 
-    // 登录后后台自动刷新收藏（用户无需切到"我的"页就会静默拉取）
     LaunchedEffect(authState.isLoggedIn) {
         if (authState.isLoggedIn) {
             profileViewModel.refreshFavoritesInBackground()
@@ -323,7 +347,9 @@ private fun MainScreen(
             1 -> CategoryScreen(
                 modifier = contentModifier,
                 onCategoryClick = onCategoryClick,
-            )            2 -> ProfileScreen(
+                onComicClick = onComicClick,
+            )
+            2 -> ProfileScreen(
                 modifier = contentModifier,
                 authViewModel = authViewModel,
                 profileViewModel = profileViewModel,
@@ -339,35 +365,37 @@ private fun MainScreen(
     }
 }
 
-// ---- Compact bottom navigation bar ----------------------------------------
+// ---- Frosted / Liquid-glass style bottom navigation bar -------------------
 
-/**
- * 紧凑型底部导航栏。
- *
- * 内容区高度 52dp（约为主流 App 的紧凑尺寸），加上系统导航栏的安全区域 padding。
- * 图标 22dp + 10sp 标签，选中态使用 primary 色 + 加粗。
- */
 @Composable
 private fun CompactBottomBar(
     selectedTab: Int,
     onSelect: (Int) -> Unit,
 ) {
     Surface(
-        modifier = Modifier.fillMaxWidth(),
-        color = MaterialTheme.colorScheme.surface,
-        shadowElevation = 8.dp,
+        modifier = Modifier
+            .fillMaxWidth()
+            .windowInsetsPadding(WindowInsets.navigationBars)
+            .padding(horizontal = 16.dp, vertical = 8.dp),
+        shape = RoundedCornerShape(28.dp),
+        color = MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.90f),
+        border = BorderStroke(
+            width = 0.75.dp,
+            color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.75f),
+        ),
+        shadowElevation = 6.dp,
     ) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .height(52.dp)
-                .windowInsetsPadding(WindowInsets.navigationBars),
+                .height(54.dp)
+                .padding(horizontal = 6.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             bottomNavItems.forEachIndexed { index, item ->
                 val selected = selectedTab == index
                 val tint = if (selected) {
-                    MaterialTheme.colorScheme.primary
+                    MaterialTheme.colorScheme.onPrimary
                 } else {
                     MaterialTheme.colorScheme.onSurfaceVariant
                 }
@@ -376,28 +404,40 @@ private fun CompactBottomBar(
                     modifier = Modifier
                         .weight(1f)
                         .fillMaxHeight()
+                        .padding(vertical = 6.dp, horizontal = 4.dp)
                         .clickable(
                             interactionSource = remember { MutableInteractionSource() },
                             indication = null,
                         ) { onSelect(index) },
                     contentAlignment = Alignment.Center,
                 ) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    Surface(
+                        shape = RoundedCornerShape(22.dp),
+                        color = if (selected) {
+                            MaterialTheme.colorScheme.primary
+                        } else {
+                            androidx.compose.ui.graphics.Color.Transparent
+                        },
+                        modifier = Modifier.fillMaxSize(),
                     ) {
-                        Icon(
-                            imageVector = if (selected) item.selectedIcon else item.unselectedIcon,
-                            contentDescription = item.label,
-                            tint = tint,
-                            modifier = Modifier.size(22.dp),
-                        )
-                        Text(
-                            text = item.label,
-                            color = tint,
-                            fontSize = 12.sp,
-                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
-                        )
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.Center,
+                        ) {
+                            Icon(
+                                imageVector = if (selected) item.selectedIcon else item.unselectedIcon,
+                                contentDescription = item.label,
+                                tint = tint,
+                                modifier = Modifier.size(20.dp),
+                            )
+                            Text(
+                                text = item.label,
+                                color = tint,
+                                fontSize = 12.sp,
+                                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                                modifier = Modifier.padding(start = 5.dp),
+                            )
+                        }
                     }
                 }
             }

@@ -8,7 +8,9 @@ import androidx.lifecycle.viewModelScope
 import com.carya.jm.data.auth.SecureAuthStore
 import com.carya.jm.data.cache.CacheManager
 import com.carya.jm.data.model.ComicItem
+import com.carya.jm.data.model.FavoriteFolder
 import com.carya.jm.data.model.parseComicItems
+import com.carya.jm.data.model.parseFavoriteFolders
 import com.carya.jm.data.python.PythonService
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -17,9 +19,11 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
-/** UI state for the full favorites page. */
+/** UI state for the full favorites page (with folder filtering). */
 data class FavoritesUiState(
     val items: List<ComicItem> = emptyList(),
+    val folders: List<FavoriteFolder> = emptyList(),
+    val selectedFolderId: String = "0",
     val isLoading: Boolean = false,
     val isLoadingMore: Boolean = false,
     val error: String? = null,
@@ -28,12 +32,6 @@ data class FavoritesUiState(
     val total: Int = 0,
 )
 
-/**
- * 更多收藏页 ViewModel。
- *
- * 收藏列表需要登录鉴权。若保存的会话 cookies 已失效，清理过期会话并提示用户重新登录
- * （不在本地持久化明文密码）。
- */
 class FavoritesViewModel(
     application: Application,
 ) : AndroidViewModel(application) {
@@ -48,25 +46,51 @@ class FavoritesViewModel(
         loadFavorites()
     }
 
-    /** Initial load or full refresh — resets to page 1. */
     fun loadFavorites() {
-        _state.value = FavoritesUiState(isLoading = true, hasMore = true)
-        viewModelScope.launch { requestPage(1, reset = true) }
+        val cur = _state.value
+        _state.value = cur.copy(
+            isLoading = true,
+            error = null,
+            items = emptyList(),
+            page = 1,
+            hasMore = true,
+        )
+        viewModelScope.launch { requestPage(1, reset = true, folderId = cur.selectedFolderId) }
     }
 
-    private suspend fun requestPage(page: Int, reset: Boolean) {
+    fun selectFolder(folderId: String) {
+        if (_state.value.selectedFolderId == folderId) return
+        _state.value = _state.value.copy(
+            selectedFolderId = folderId,
+            isLoading = true,
+            error = null,
+            items = emptyList(),
+            page = 1,
+            hasMore = true,
+        )
+        viewModelScope.launch { requestPage(1, reset = true, folderId = folderId) }
+    }
+
+    private suspend fun requestPage(page: Int, reset: Boolean, folderId: String) {
         try {
             val result = withContext(Dispatchers.IO) {
-                python.favoriteFolder(page = page)
+                python.favoriteFolder(page = page, folderId = folderId)
             }
+            if (_state.value.selectedFolderId != folderId) return
+
             if (result.optBoolean("ok", false)) {
+                val parsedFolders = parseFavoriteFolders(result)
+                val foldersToKeep = if (parsedFolders.isNotEmpty()) parsedFolders else _state.value.folders
                 if (reset) {
                     val items = parseComicItems(result).distinctBy { it.id }
                     val total = result.optInt("total", items.size)
-                    // 首页数据同步写收藏缓存，让"我的"页与详情页的收藏状态保持一致
-                    CacheManager.get().cacheFavorites(items)
+                    if (folderId == "0") {
+                        CacheManager.get().cacheFavorites(items)
+                    }
                     _state.value = FavoritesUiState(
                         items = items,
+                        folders = foldersToKeep,
+                        selectedFolderId = folderId,
                         isLoading = false,
                         hasMore = items.isNotEmpty() && items.size < total,
                         page = 1,
@@ -81,6 +105,7 @@ class FavoritesViewModel(
                     val total = result.optInt("total", current.total)
                     _state.value = current.copy(
                         items = current.items + newItems,
+                        folders = foldersToKeep,
                         page = page,
                         isLoadingMore = false,
                         hasMore = newItems.isNotEmpty() && (current.items.size + newItems.size) < total,
@@ -110,16 +135,16 @@ class FavoritesViewModel(
         }
     }
 
-    /** Load the next page and append (infinite scroll). */
     fun loadMore() {
         val current = _state.value
         if (current.isLoadingMore || !current.hasMore || current.isLoading) return
 
         _state.value = current.copy(isLoadingMore = true)
-        viewModelScope.launch { requestPage(current.page + 1, reset = false) }
+        viewModelScope.launch {
+            requestPage(current.page + 1, reset = false, folderId = current.selectedFolderId)
+        }
     }
 
-    /** Refresh — same as loadFavorites, reloads from page 1. */
     fun refresh() {
         loadFavorites()
     }

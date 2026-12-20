@@ -13,7 +13,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
-/** Filter option for the home page. */
+/** Filter option for the home/search pages. */
 data class FilterOption(val key: String, val label: String)
 
 /** Time filter options. */
@@ -35,16 +35,14 @@ val CATEGORY_FILTERS = listOf(
     FilterOption("another", "其他"),
 )
 
-/**
- * Describes how a comic list page loads its data.
- *
- * @param kind     "filter" -> categories_filter; "search" -> search 接口
- * @param category categories_filter 的分类参数 ("0"=全部, "doujin", "single", ...)
- * @param orderBy  排序: "mr"=最新, "mv"=最多浏览, "tf"=最多爱心
- * @param time     时间段: "a"=全部, "t"=今日, "w"=本周, "m"=本月
- * @param query    kind="search" 时的搜索词（关键词或标签名）
- * @param mainTag  0=按关键词搜索, 3=按标签搜索
- */
+/** Search result sort options. */
+val SEARCH_SORT_OPTIONS = listOf(
+    FilterOption("mr", "最新"),
+    FilterOption("mv", "最多浏览"),
+    FilterOption("tf", "最多喜欢"),
+    FilterOption("mp", "最多图片"),
+)
+
 data class ComicQuery(
     val kind: String = "filter",
     val category: String = "0",
@@ -54,17 +52,21 @@ data class ComicQuery(
     val mainTag: Int = 0,
 )
 
-/** UI state for the home page. */
+/** UI state for the home/search/category-detail pages. */
 data class HomeUiState(
     val items: List<ComicItem> = emptyList(),
-    val isLoading: Boolean = false,        // initial / refresh loading
-    val isLoadingMore: Boolean = false,    // infinite scroll loading
+    val isLoading: Boolean = false,
+    val isLoadingMore: Boolean = false,
     val error: String? = null,
     val time: String = "a",
     val category: String = "0",
+    val orderBy: String = "mv",
     val page: Int = 1,
-    val hasMore: Boolean = true,           // whether more pages are available
-    val hasSearched: Boolean = false,      // 搜索页：是否已执行过一次搜索
+    val hasMore: Boolean = true,
+    val hasSearched: Boolean = false,
+    val weeklyItems: List<ComicItem> = emptyList(),
+    val weeklyTitle: String = "每周必看",
+    val isWeeklyLoading: Boolean = false,
 )
 
 class HomeViewModel(
@@ -74,8 +76,6 @@ class HomeViewModel(
 ) : ViewModel() {
 
     private val python = PythonService()
-
-    /** 当前查询条件（搜索页可通过 [searchByKeyword] 动态修改）。 */
     private var query: ComicQuery = initialQuery
 
     private val _state = MutableStateFlow(
@@ -83,13 +83,14 @@ class HomeViewModel(
             isLoading = initialLoad,
             category = initialQuery.category,
             time = initialQuery.time,
+            orderBy = initialQuery.orderBy,
             hasMore = initialLoad,
+            hasSearched = initialQuery.kind == "search" && initialQuery.query.isNotBlank(),
         )
     )
     val state: StateFlow<HomeUiState> = _state.asStateFlow()
 
     companion object {
-        /** Factory for creating a HomeViewModel bound to a specific query. */
         fun factory(
             query: ComicQuery,
             initialLoad: Boolean = true,
@@ -105,8 +106,6 @@ class HomeViewModel(
 
     init {
         if (initialLoad) {
-            // 仅首页默认查询（全部时间+全部分类+最多浏览）读缓存。
-            // 分类详情页（useCache=false）每次都从网络获取。
             if (useCache && query.kind == "filter" && query.time == "a" &&
                 query.category == "0" && query.orderBy == "mv"
             ) {
@@ -126,14 +125,13 @@ class HomeViewModel(
         }
     }
 
-    /** Fetch a single page according to the query kind. */
-    private suspend fun fetchPage(page: Int, time: String, category: String) =
+    private suspend fun fetchPage(page: Int, time: String, category: String, orderBy: String) =
         withContext(Dispatchers.IO) {
             if (query.kind == "search") {
                 python.search(
                     query = query.query,
                     page = page,
-                    orderBy = query.orderBy,
+                    orderBy = orderBy,
                     time = query.time,
                     mainTag = query.mainTag,
                 )
@@ -142,12 +140,11 @@ class HomeViewModel(
                     page = page,
                     time = time,
                     category = category,
-                    orderBy = query.orderBy,
+                    orderBy = orderBy,
                 )
             }
         }
 
-    /** Initial load or full refresh — resets to page 1 and clears existing items. */
     fun loadComics() {
         _state.value = _state.value.copy(
             isLoading = true,
@@ -160,19 +157,17 @@ class HomeViewModel(
         viewModelScope.launch {
             try {
                 val s = _state.value
-                val result = fetchPage(1, s.time, s.category)
+                val result = fetchPage(1, s.time, s.category, s.orderBy)
                 if (result.optBoolean("ok", false)) {
                     val items = parseComicItems(result).distinctBy { it.id }
-                // 仅首页缓存第一页结果，分类详情页不写缓存
-                if (useCache && query.kind == "filter") {
-                    CacheManager.get().cacheHomeComics(items, s.time, s.category, query.orderBy)
-                }
-                _state.value = _state.value.copy(
-                    items = items,
-                    isLoading = false,
-                    // 车号直达（单本包装）结果没有下一页
-                    hasMore = items.isNotEmpty() && !result.optBoolean("single", false),
-                )
+                    if (useCache && query.kind == "filter") {
+                        CacheManager.get().cacheHomeComics(items, s.time, s.category, s.orderBy)
+                    }
+                    _state.value = _state.value.copy(
+                        items = items,
+                        isLoading = false,
+                        hasMore = items.isNotEmpty() && !result.optBoolean("single", false),
+                    )
                 } else {
                     _state.value = _state.value.copy(
                         isLoading = false,
@@ -188,7 +183,6 @@ class HomeViewModel(
         }
     }
 
-    /** Load the next page and append to existing items (infinite scroll). */
     fun loadMore() {
         val current = _state.value
         if (current.isLoadingMore || !current.hasMore || current.isLoading) return
@@ -198,10 +192,8 @@ class HomeViewModel(
         viewModelScope.launch {
             try {
                 val nextPage = current.page + 1
-                val result = fetchPage(nextPage, current.time, current.category)
+                val result = fetchPage(nextPage, current.time, current.category, current.orderBy)
                 if (result.optBoolean("ok", false)) {
-                    // 按id去重：翻页可能返回重复条目（例如车号直达结果恒为同一本子），
-                    // 重复 key 会导致 LazyVerticalGrid 崩溃。
                     val existingIds = current.items.map { it.id }.toSet()
                     val newItems = parseComicItems(result)
                         .distinctBy { it.id }
@@ -210,7 +202,6 @@ class HomeViewModel(
                         items = current.items + newItems,
                         page = nextPage,
                         isLoadingMore = false,
-                        // 全部是重复条目说明没有新内容了，停止翻页
                         hasMore = newItems.isNotEmpty() && !result.optBoolean("single", false),
                     )
                 } else {
@@ -219,7 +210,7 @@ class HomeViewModel(
                         hasMore = false,
                     )
                 }
-            } catch (e: Exception) {
+            } catch (_: Exception) {
                 _state.value = current.copy(
                     isLoadingMore = false,
                 )
@@ -227,21 +218,66 @@ class HomeViewModel(
         }
     }
 
-    /** Refresh — same as loadComics, reloads from page 1. */
     fun refresh() {
         loadComics()
     }
 
-    /** 搜索页：按关键词搜索（main_tag=0），替换当前查询并从第 1 页重新加载。 */
-    fun searchByKeyword(keyword: String) {
+    /** Load 'Must-Watch of the Week' (每周必看) list for Search/Discovery. */
+    fun loadWeeklyMustWatch(force: Boolean = false) {
+        val current = _state.value
+        if (current.isWeeklyLoading) return
+        if (!force && current.weeklyItems.isNotEmpty()) return
+
+        _state.value = current.copy(isWeeklyLoading = true)
+        viewModelScope.launch {
+            try {
+                val result = withContext(Dispatchers.IO) {
+                    python.getWeeklyMustWatch()
+                }
+                if (result.optBoolean("ok", false)) {
+                    val items = parseComicItems(result).distinctBy { it.id }
+                    val title = result.optString("title", "每周必看").ifBlank { "每周必看" }
+                    _state.value = _state.value.copy(
+                        weeklyItems = items,
+                        weeklyTitle = title,
+                        isWeeklyLoading = false,
+                    )
+                } else {
+                    _state.value = _state.value.copy(isWeeklyLoading = false)
+                }
+            } catch (_: Exception) {
+                _state.value = _state.value.copy(isWeeklyLoading = false)
+            }
+        }
+    }
+
+    /** 搜索页：按关键词/作者/标签搜索，替换当前查询并从第 1 页重新加载。 */
+    fun searchByKeyword(keyword: String, mainTag: Int = 0) {
         val trimmed = keyword.trim()
         if (trimmed.isEmpty()) return
-        query = ComicQuery(kind = "search", query = trimmed, mainTag = 0)
-        _state.value = _state.value.copy(hasSearched = true)
+        val currentOrder = if (query.kind == "search") _state.value.orderBy else "mr"
+        query = ComicQuery(
+            kind = "search",
+            query = trimmed,
+            mainTag = mainTag,
+            orderBy = currentOrder,
+        )
+        _state.value = _state.value.copy(
+            hasSearched = true,
+            orderBy = currentOrder,
+        )
         loadComics()
     }
 
-    /** Change the time filter and reload from page 1. */
+    /** 切换搜索结果排序方式并重新加载。 */
+    fun setSearchOrderBy(orderBy: String) {
+        if (query.kind != "search" || query.query.isBlank()) return
+        if (_state.value.orderBy == orderBy) return
+        query = query.copy(orderBy = orderBy)
+        _state.value = _state.value.copy(orderBy = orderBy)
+        loadComics()
+    }
+
     fun setTime(time: String) {
         if (query.kind == "search") return
         if (_state.value.time == time) return
@@ -249,7 +285,6 @@ class HomeViewModel(
         loadComics()
     }
 
-    /** Change the category filter and reload from page 1. */
     fun setCategory(category: String) {
         if (query.kind == "search") return
         if (_state.value.category == category) return

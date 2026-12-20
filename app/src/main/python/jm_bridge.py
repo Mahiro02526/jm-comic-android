@@ -62,6 +62,37 @@ _jm_client = None   # JmApiClient / JmHtmlClient instance
 _username = None    # str -- stored locally because JmApiClient.login() doesn't set _username
 _user_info = {}     # dict -- user info captured from the login response
 _best_domain = None  # str -- best API domain picked by test_domains(), applied to all clients
+_proxy_url = None    # str -- optional user-configured HTTP/SOCKS5 proxy URL
+
+
+_PROXY_RE = re.compile(r"^(https?|socks5h?)://[^\s]+$", re.IGNORECASE)
+
+
+def _apply_proxy(option=None, client=None):
+    """Apply user-configured proxy (or clear it) on jmcomic option/client."""
+    proxies = {"http": _proxy_url, "https": _proxy_url} if _proxy_url else None
+    if option is not None:
+        try:
+            meta = option.client.postman.meta_data
+            if proxies:
+                meta["proxies"] = proxies
+            else:
+                meta.pop("proxies", None)
+        except Exception:
+            pass
+    if client is not None:
+        try:
+            if proxies:
+                client["proxies"] = proxies
+            else:
+                try:
+                    meta = getattr(client, "postman", None)
+                    if meta is not None and hasattr(meta, "meta_data"):
+                        meta.meta_data.pop("proxies", None)
+                except Exception:
+                    pass
+        except Exception:
+            pass
 
 
 def _call_api(api_func, *args, **kwargs):
@@ -131,8 +162,10 @@ def _ensure_client():
     if _jm_client is None:
         jmcomic = _ensure_jmcomic()
         _jm_option = jmcomic.JmOption.default()
+        _apply_proxy(_jm_option, None)
         _jm_client = _jm_option.new_jm_client()
         _apply_best_domain(_jm_option, _jm_client)
+        _apply_proxy(_jm_option, _jm_client)
     return _jm_client
 
 
@@ -212,8 +245,10 @@ def login(payload: dict) -> str:
         # Create a fresh option + client for each login attempt so stale
         # cookies from a previous session don't interfere.
         _jm_option = jmcomic.JmOption.default()
+        _apply_proxy(_jm_option, None)
         _jm_client = _jm_option.new_jm_client()
         _apply_best_domain(_jm_option, _jm_client)
+        _apply_proxy(_jm_option, _jm_client)
 
         # JmApiClient.login(username, password) -- POSTs to /login and stores
         # session cookies on the client.  Returns a JmApiResp containing
@@ -288,8 +323,10 @@ def restore_session(payload: dict) -> str:
 
         # Create a fresh client and inject the saved cookies.
         _jm_option = jmcomic.JmOption.default()
+        _apply_proxy(_jm_option, None)
         _jm_client = _jm_option.new_jm_client()
         _apply_best_domain(_jm_option, _jm_client)
+        _apply_proxy(_jm_option, _jm_client)
         _jm_client['cookies'] = cookies
         _jm_client._username = username
         _username = username
@@ -369,9 +406,25 @@ def categories_filter(payload: dict) -> str:
         for aid, info in result.content:
             items.append(_serialize_content_item(aid, info))
 
+        folders = []
+        try:
+            if hasattr(result, "iter_folder_id_name"):
+                for fid, fname in result.iter_folder_id_name():
+                    folders.append({"id": str(fid), "name": str(fname)})
+            elif hasattr(result, "folder_list") and isinstance(result.folder_list, list):
+                for f in result.folder_list:
+                    if isinstance(f, dict):
+                        folders.append({
+                            "id": str(f.get("FID", f.get("id", ""))),
+                            "name": str(f.get("name", "")),
+                        })
+        except Exception:
+            folders = []
+
         return json.dumps({
             "ok": True,
             "items": items,
+            "folders": folders,
             "total": result.total,
             "page": page,
         })
@@ -416,6 +469,8 @@ def get_album_detail(payload: dict) -> str:
                 "page_count": album.page_count,
                 "pub_date": getattr(album, "pub_date", ""),
                 "update_date": getattr(album, "update_date", ""),
+                "likes": str(getattr(album, "likes", "") or ""),
+                "views": str(getattr(album, "views", "") or ""),
                 "cover_url": _get_cover_url(album_id),
                 "episodes": episodes,
             },
@@ -937,9 +992,25 @@ def favorite_folder(payload: dict) -> str:
         for aid, info in result.content:
             items.append(_serialize_content_item(aid, info))
 
+        folders = []
+        try:
+            if hasattr(result, "iter_folder_id_name"):
+                for fid, fname in result.iter_folder_id_name():
+                    folders.append({"id": str(fid), "name": str(fname)})
+            elif hasattr(result, "folder_list") and isinstance(result.folder_list, list):
+                for f in result.folder_list:
+                    if isinstance(f, dict):
+                        folders.append({
+                            "id": str(f.get("FID", f.get("id", ""))),
+                            "name": str(f.get("name", "")),
+                        })
+        except Exception:
+            folders = []
+
         return json.dumps({
             "ok": True,
             "items": items,
+            "folders": folders,
             "total": result.total,
             "page": page,
         })
@@ -1263,6 +1334,138 @@ def set_domain(payload: dict) -> str:
     return json.dumps({"ok": True, "applied": _best_domain})
 
 
+def set_proxy(payload: dict) -> str:
+    """Configure an optional HTTP/HTTPS/SOCKS5 proxy for jmcomic network requests.
+
+    Pass an empty string to disable the proxy.
+    """
+    global _proxy_url, _jm_client, _jm_option
+    raw = str(payload.get("proxy", "") or "").strip()
+    if raw and not _PROXY_RE.match(raw):
+        return json.dumps({
+            "ok": False,
+            "error": "代理格式无效，请使用 http://、https:// 或 socks5:// 开头",
+        })
+
+    _proxy_url = raw or None
+    saved_cookies = None
+    if _jm_client is not None:
+        try:
+            saved_cookies = dict(_jm_client["cookies"])
+        except Exception:
+            saved_cookies = None
+
+    _jm_client = None
+    _jm_option = None
+    if saved_cookies is not None:
+        try:
+            client = _ensure_client()
+            client["cookies"] = saved_cookies
+            if _username:
+                client._username = _username
+        except Exception:
+            pass
+    return json.dumps({"ok": True, "proxy": _proxy_url or ""})
+
+
+def week_must_watch(payload: dict) -> str:
+    """Fetch 'Must-Watch of the Week' (每周必看) comics.
+
+    Uses JM's /week and /week/filter endpoints when available, with a seamless
+    fallback to weekly most-viewed comics so the section always populates.
+    """
+    week_id = str(payload.get("week_id", "") or "").strip()
+    week_type = str(payload.get("week_type", "") or "").strip()
+    try:
+        items = []
+        week_title = "每周必看"
+        try:
+            client = _ensure_client()
+            if hasattr(client, "req_api"):
+                if not week_id or not week_type:
+                    meta_resp = client.req_api("/week")
+                    meta_data = getattr(meta_resp, "model_data", None) or getattr(meta_resp, "resdata", None)
+                    if isinstance(meta_data, dict):
+                        cats = meta_data.get("categories") or []
+                        types = meta_data.get("type") or []
+                        if not week_id and cats and isinstance(cats[0], dict):
+                            week_id = str(cats[0].get("id", ""))
+                            week_title = str(cats[0].get("time", "") or "每周必看")
+                        if not week_type and types and isinstance(types[0], dict):
+                            week_type = str(types[0].get("id", "manga"))
+                if week_id:
+                    filter_resp = client.req_api(
+                        "/week/filter",
+                        params={"id": week_id, "type": week_type or "manga"},
+                    )
+                    fdata = getattr(filter_resp, "model_data", None) or getattr(filter_resp, "resdata", None)
+                    raw_list = fdata.get("list") if isinstance(fdata, dict) else None
+                    if isinstance(raw_list, list):
+                        for entry in raw_list:
+                            if not isinstance(entry, dict):
+                                continue
+                            aid = str(entry.get("id", "")).strip()
+                            if not aid:
+                                continue
+                            items.append({
+                                "id": aid,
+                                "title": str(entry.get("name", "") or ""),
+                                "author": str(entry.get("author", "") or ""),
+                                "cover_url": _get_cover_url(aid),
+                            })
+        except Exception:
+            items = []
+
+        if not items:
+            result = _call_api(lambda c: c.categories_filter(
+                page=1,
+                time="w",
+                category="0",
+                order_by="mv",
+            ))
+            for aid, info in result.content:
+                items.append(_serialize_content_item(aid, info))
+
+        return json.dumps({
+            "ok": True,
+            "title": week_title,
+            "items": items[:24],
+        })
+    except Exception as exc:
+        return json.dumps({"ok": False, "error": str(exc)})
+
+
+def random_comics(payload: dict) -> str:
+    """Fetch a shuffled batch of random comics for discovery."""
+    import random
+    count = max(1, min(20, int(payload.get("count", 10))))
+    try:
+        order_by = random.choice(["mv", "tf", "mr"])
+        page = random.randint(1, 35)
+        result = _call_api(lambda c: c.categories_filter(
+            page=page,
+            time="a",
+            category="0",
+            order_by=order_by,
+        ))
+        items = [_serialize_content_item(aid, info) for aid, info in result.content]
+        if not items:
+            result = _call_api(lambda c: c.categories_filter(
+                page=1,
+                time="w",
+                category="0",
+                order_by="mv",
+            ))
+            items = [_serialize_content_item(aid, info) for aid, info in result.content]
+        random.shuffle(items)
+        return json.dumps({
+            "ok": True,
+            "items": items[:count],
+        })
+    except Exception as exc:
+        return json.dumps({"ok": False, "error": str(exc)})
+
+
 def toggle_favorite(payload: dict) -> str:
     """收藏 / 取消收藏（切换语义）。
 
@@ -1369,6 +1572,9 @@ _OPERATIONS = {
     "download_album_api": download_album_api,
     "test_domains": test_domains,
     "set_domain": set_domain,
+    "set_proxy": set_proxy,
+    "week_must_watch": week_must_watch,
+    "random_comics": random_comics,
     "toggle_favorite": toggle_favorite,
     "search": search,
     "favorite_folder": favorite_folder,
