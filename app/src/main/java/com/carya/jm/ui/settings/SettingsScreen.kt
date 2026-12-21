@@ -152,6 +152,11 @@ fun SettingsScreen(
     var latencyTab by remember { mutableIntStateOf(0) } // 0 = API, 1 = Image CDN
     var testingLatency by remember { mutableStateOf(false) }
 
+    // Data Saver & Prefetch policy
+    var dataSaverMode by remember { mutableStateOf(AppSettings.dataSaverMode) }
+    var detailPreloadMode by remember { mutableStateOf(AppSettings.detailPreloadMode) }
+    var readerPrefetchPages by remember { mutableIntStateOf(AppSettings.readerPrefetchPages) }
+
     // Download defaults
     var defaultImgFmt by remember { mutableStateOf(AppSettings.defaultDownloadImageFormat) }
     var defaultExportFmt by remember { mutableStateOf(AppSettings.defaultDownloadExportFormat) }
@@ -215,6 +220,7 @@ fun SettingsScreen(
 
                 AppSettings.domainTestResults = DomainProbeResult.toJsonString(newApi)
                 AppSettings.imageCdnTestResults = DomainProbeResult.toJsonString(newCdn)
+                AppSettings.lastProbeTimestampMs = System.currentTimeMillis()
                 apiResults = newApi
                 cdnResults = newCdn
 
@@ -280,6 +286,9 @@ fun SettingsScreen(
                 customImageCdn = AppSettings.customImageCdn
                 selectedDomain = AppSettings.selectedDomain
                 selectedImageCdn = AppSettings.selectedImageCdn
+                dataSaverMode = AppSettings.dataSaverMode
+                detailPreloadMode = AppSettings.detailPreloadMode
+                readerPrefetchPages = AppSettings.readerPrefetchPages
                 defaultImgFmt = AppSettings.defaultDownloadImageFormat
                 defaultExportFmt = AppSettings.defaultDownloadExportFormat
                 exportPerChapter = AppSettings.exportPerChapter
@@ -763,6 +772,66 @@ fun SettingsScreen(
                 )
             }
 
+            // ---- 省流与预加载策略 ----
+            item { SectionHeader("省流与预加载策略") }
+            item {
+                val isMeteredNow = remember(dataSaverMode) { NetworkManager.isMetered(context) }
+                val isSaverActiveNow = remember(dataSaverMode) { NetworkManager.isDataSaverActive(context) }
+                val netStatusText = buildString {
+                    append(if (isMeteredNow) "当前为移动/计费网络" else "当前为 Wi-Fi/不计费网络")
+                    append(" · ")
+                    append(if (isSaverActiveNow) "省流策略已生效" else "标准高速模式")
+                }
+                ChipGroupSettingItem(
+                    title = "智能省流模式",
+                    subtitle = "$netStatusText。开启后自动跳过启动全量测速、关闭详情与下一章预加载，并收窄阅读器预加载窗口",
+                    options = listOf(
+                        AppSettings.DATA_SAVER_AUTO to "自动（移动网络省流）",
+                        AppSettings.DATA_SAVER_OFF to "关闭",
+                        AppSettings.DATA_SAVER_ON to "始终开启",
+                    ),
+                    selectedKey = dataSaverMode,
+                    onSelect = {
+                        dataSaverMode = it
+                        AppSettings.dataSaverMode = it
+                    },
+                )
+            }
+            item {
+                ChipGroupSettingItem(
+                    title = "详情页自动预加载",
+                    subtitle = "仅在 Wi-Fi 且未省流时延迟触发，快速浏览退出自动取消，避免偷跑流量",
+                    options = listOf(
+                        AppSettings.DETAIL_PRELOAD_OFF to "关闭（最省流量）",
+                        AppSettings.DETAIL_PRELOAD_WIFI_META to "仅预加载目录（推荐）",
+                        AppSettings.DETAIL_PRELOAD_WIFI_IMAGES to "预加载前 3 页图片",
+                    ),
+                    selectedKey = detailPreloadMode,
+                    onSelect = {
+                        detailPreloadMode = it
+                        AppSettings.detailPreloadMode = it
+                    },
+                )
+            }
+            item {
+                ChipGroupSettingItem(
+                    title = "阅读器滑动预加载窗口",
+                    subtitle = "仅提前加载当前页后 N 页，不再拉取整章未读页面（省流生效时自动限 ≤ 2 页）",
+                    options = listOf(
+                        "2" to "2 页（极省）",
+                        "4" to "4 页",
+                        "6" to "6 页（推荐）",
+                        "10" to "10 页（流畅）",
+                    ),
+                    selectedKey = readerPrefetchPages.toString(),
+                    onSelect = {
+                        val v = it.toIntOrNull() ?: 6
+                        readerPrefetchPages = v
+                        AppSettings.readerPrefetchPages = v
+                    },
+                )
+            }
+
             // ---- 内存与磁盘缓存 ----
             item { SectionHeader("内存与磁盘缓存") }
             item {
@@ -1021,9 +1090,9 @@ fun SettingsScreen(
                 val currentVersion = remember {
                     try {
                         "v" + (context.packageManager
-                            .getPackageInfo(context.packageName, 0).versionName ?: "4.2.0")
+                            .getPackageInfo(context.packageName, 0).versionName ?: "4.4.0")
                     } catch (_: Exception) {
-                        "v4.2.0"
+                        "v4.4.0"
                     }
                 }
                 ActionSettingItem(

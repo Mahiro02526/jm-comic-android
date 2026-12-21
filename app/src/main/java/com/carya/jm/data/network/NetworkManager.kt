@@ -11,6 +11,7 @@ import coil.disk.DiskCache
 import coil.memory.MemoryCache
 import com.carya.jm.data.python.PythonService
 import com.carya.jm.data.settings.AppSettings
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -18,6 +19,7 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withContext
 import okhttp3.ConnectionPool
 import okhttp3.Credentials
+import okhttp3.Dispatcher
 import okhttp3.Dns
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.Interceptor
@@ -194,6 +196,7 @@ object NetworkManager {
     )
 
     private val dnsCache = ConcurrentHashMap<String, DnsCacheEntry>()
+    private val inFlightDownloads = ConcurrentHashMap<String, CompletableDeferred<Boolean>>()
 
     private val bootstrapDns = object : Dns {
         override fun lookup(hostname: String): List<InetAddress> {
@@ -258,9 +261,17 @@ object NetworkManager {
         Coil.setImageLoader(newLoader)
     }
 
-    /** 将当前 Kotlin 侧网络配置同步到 Python 桥接层（建议在 Dispatchers.IO 调用）。 */
+    /**
+     * 将当前 Kotlin 侧网络配置、已缓存的 DoH 解析结果与按延迟排序的健康备用 API 列表
+     * 同步到 Python 桥接层（建议在 Dispatchers.IO 调用）。
+     */
     fun syncToPython() {
         try {
+            val dohSnapshot = collectDohSnapshotForPython()
+            val fallbackDomains = DomainProbeResult.parseList(AppSettings.domainTestResults)
+                .filter { it.success }
+                .map { it.domain }
+                .distinct()
             PythonService().configureNetwork(
                 routingMode = AppSettings.routingMode,
                 proxyUrl = AppSettings.proxyUrl,
@@ -269,9 +280,34 @@ object NetworkManager {
                 dohEnabled = AppSettings.dohEnabled,
                 dohUrl = AppSettings.dohUrl,
                 http2Enabled = AppSettings.http2Enabled,
+                dohHosts = dohSnapshot,
+                fallbackDomains = fallbackDomains,
             )
         } catch (_: Exception) {
         }
+    }
+
+    private fun collectDohSnapshotForPython(): Map<String, String> {
+        if (!AppSettings.dohEnabled || shouldProxyApi()) return emptyMap()
+        val now = System.currentTimeMillis()
+        val snapshot = LinkedHashMap<String, String>()
+        // Include all fresh DoH entries already in Kotlin's DNS cache
+        for ((host, entry) in dnsCache) {
+            if (entry.viaDoh && entry.expiresAtMs > now) {
+                entry.addresses.firstOrNull()?.hostAddress?.let { ip ->
+                    snapshot[host] = ip
+                }
+            }
+        }
+        // Also seed from latest probe results if they were resolved via DoH
+        val recentProbes = DomainProbeResult.parseList(AppSettings.domainTestResults) +
+            DomainProbeResult.parseList(AppSettings.imageCdnTestResults)
+        for (p in recentProbes) {
+            if (p.viaDoh && p.resolvedIp.isNotBlank() && p.domain !in snapshot) {
+                snapshot[p.domain.lowercase()] = p.resolvedIp
+            }
+        }
+        return snapshot
     }
 
     fun shouldProxyApi(): Boolean {
@@ -301,6 +337,45 @@ object NetworkManager {
         val caps = cm.getNetworkCapabilities(net) ?: return false
         return caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
             caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)
+    }
+
+    /** 检查当前网络是否为计费网络（移动流量 / 热点）。 */
+    fun isMetered(context: Context): Boolean {
+        val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+            ?: return false
+        return cm.isActiveNetworkMetered
+    }
+
+    /** 根据用户的省流模式偏好和当前网络状态判断省流模式是否生效。 */
+    fun isDataSaverActive(context: Context): Boolean = when (AppSettings.dataSaverMode) {
+        AppSettings.DATA_SAVER_ON -> true
+        AppSettings.DATA_SAVER_OFF -> false
+        else -> isMetered(context)
+    }
+
+    /** 计算当前生效的阅读器滑动预加载提前页数（省流时自动收窄至最多 2 页）。 */
+    fun effectivePrefetchAhead(context: Context): Int {
+        val configured = AppSettings.readerPrefetchPages
+        return if (isDataSaverActive(context)) minOf(2, configured) else configured
+    }
+
+    /**
+     * 生成与图片 CDN 主机名无关的稳定缓存 Key（例如 `jm_img:/media/albums/12345_3x4.jpg`），
+     * 防止切换或优选不同 CDN 域名后导致 Coil 内存/磁盘封面缓存全部失效重下。
+     */
+    fun normalizeCoverCacheKey(url: String): String {
+        val trimmed = url.trim()
+        if (trimmed.isEmpty()) return ""
+        return try {
+            val parsed = trimmed.toHttpUrlOrNull()
+            if (parsed != null && isJmImageHost(parsed.host)) {
+                "jm_img:${parsed.encodedPath}"
+            } else {
+                trimmed
+            }
+        } catch (_: Exception) {
+            trimmed
+        }
     }
 
     // ---- Cache inspection & cleanup ---------------------------------------
@@ -353,8 +428,9 @@ object NetworkManager {
     // ---- Async direct Kotlin image downloader (HTTP/2 + DoH + CDN fallback) ----
 
     /**
-     * 直接在 Kotlin OkHttp 协程中异步下载原图到 [targetFile]，
-     * 绕过 Python GIL 竞争并完整复用 HTTP/2 连接池、DoH 与图片 CDN 分流策略。
+     * 直接在 Kotlin OkHttp 协程中异步下载原图到 [targetFile]：
+     * - 绕过 Python GIL 竞争并完整复用 HTTP/2 连接池、DoH 与图片 CDN 分流策略
+     * - 内置并发去重（同一目标文件正在下载时，后来协程直接等待结果，绝不重复消耗流量）
      */
     suspend fun downloadImageToFile(
         url: String,
@@ -362,40 +438,65 @@ object NetworkManager {
         referer: String = "https://18comic.vip/",
     ): Boolean = withContext(Dispatchers.IO) {
         if (url.isBlank()) return@withContext false
-        val client = imageClient
-        val request = Request.Builder()
-            .url(url)
-            .header("User-Agent", "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/126.0.0.0 Mobile Safari/537.36")
-            .header("Referer", referer)
-            .header("Accept", "image/avif,image/webp,image/apng,image/*,*/*;q=0.8")
-            .get()
-            .build()
+        if (targetFile.isFile && targetFile.length() > 64L) return@withContext true
 
-        targetFile.parentFile?.mkdirs()
-        val tmpFile = File(targetFile.parentFile, ".tmp_${targetFile.name}_${System.nanoTime()}")
+        val key = try {
+            targetFile.canonicalPath
+        } catch (_: Exception) {
+            targetFile.absolutePath
+        }
+
+        val ownDeferred = CompletableDeferred<Boolean>()
+        val existing = inFlightDownloads.putIfAbsent(key, ownDeferred)
+        if (existing != null) {
+            return@withContext existing.await()
+        }
+
+        var ok = false
         try {
-            client.newCall(request).execute().use { resp ->
-                if (!resp.isSuccessful) return@withContext false
-                val body = resp.body ?: return@withContext false
-                body.byteStream().use { input ->
-                    FileOutputStream(tmpFile).use { output ->
-                        val copied = input.copyTo(output)
-                        if (copied < 64L) {
-                            tmpFile.delete()
-                            return@withContext false
+            if (targetFile.isFile && targetFile.length() > 64L) {
+                ok = true
+                return@withContext true
+            }
+            val client = imageClient
+            val request = Request.Builder()
+                .url(url)
+                .header("User-Agent", "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/126.0.0.0 Mobile Safari/537.36")
+                .header("Referer", referer)
+                .header("Accept", "image/avif,image/webp,image/apng,image/*,*/*;q=0.8")
+                .get()
+                .build()
+
+            targetFile.parentFile?.mkdirs()
+            val tmpFile = File(targetFile.parentFile, ".tmp_${targetFile.name}_${System.nanoTime()}")
+            try {
+                client.newCall(request).execute().use { resp ->
+                    if (!resp.isSuccessful) return@withContext false
+                    val body = resp.body ?: return@withContext false
+                    body.byteStream().use { input ->
+                        FileOutputStream(tmpFile).use { output ->
+                            val copied = input.copyTo(output)
+                            if (copied < 64L) {
+                                tmpFile.delete()
+                                return@withContext false
+                            }
                         }
                     }
                 }
-            }
-            if (targetFile.exists()) targetFile.delete()
-            if (!tmpFile.renameTo(targetFile)) {
-                tmpFile.copyTo(targetFile, overwrite = true)
+                if (targetFile.exists()) targetFile.delete()
+                if (!tmpFile.renameTo(targetFile)) {
+                    tmpFile.copyTo(targetFile, overwrite = true)
+                    tmpFile.delete()
+                }
+                ok = true
+                true
+            } catch (_: Exception) {
                 tmpFile.delete()
+                false
             }
-            true
-        } catch (_: Exception) {
-            tmpFile.delete()
-            false
+        } finally {
+            inFlightDownloads.remove(key, ownDeferred)
+            ownDeferred.complete(ok)
         }
     }
 
@@ -574,7 +675,14 @@ object NetworkManager {
             listOf(Protocol.HTTP_1_1)
         }
 
+        // 针对单图片 CDN 主机放开单主机并发至 12（HTTP/2 单条 TCP 连接多路复用，不增加握手开销）
+        val customDispatcher = Dispatcher().apply {
+            maxRequests = if (attachCdnInterceptor) 48 else 24
+            maxRequestsPerHost = if (attachCdnInterceptor) 12 else 8
+        }
+
         return OkHttpClient.Builder()
+            .dispatcher(customDispatcher)
             .protocols(protocols)
             .connectionPool(sharedPool)
             .retryOnConnectionFailure(true)
@@ -689,6 +797,7 @@ object NetworkManager {
             var lastException: IOException? = null
             var lastResponse: Response? = null
             var attempts = 0
+            var notFoundRetries = 0
 
             for (host in candidates) {
                 if (attempts >= 3) break
@@ -706,8 +815,13 @@ object NetworkManager {
                         return resp
                     }
                     lastResponse = resp
-                    // Retry other CDNs on gateway/rate-limit/forbidden/missing-mirror errors
-                    if (resp.code !in listOf(403, 404, 429, 500, 502, 503, 504)) {
+                    // 404 资源缺失最多跨 1 个备用 CDN 复核，避免对真正不存在的封面/图片浪费 3 倍额度
+                    if (resp.code == 404) {
+                        notFoundRetries++
+                        if (notFoundRetries >= 2) return resp
+                        continue
+                    }
+                    if (resp.code !in listOf(403, 429, 500, 502, 503, 504)) {
                         return resp
                     }
                 } catch (e: IOException) {

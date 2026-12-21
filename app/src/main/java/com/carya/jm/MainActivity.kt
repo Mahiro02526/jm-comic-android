@@ -71,10 +71,27 @@ class MainActivity : FragmentActivity() {
             NetworkManager.syncToPython()
         }
 
-        // 启动后后台轻量测速（API + 图片 CDN，支持 DoH 与 HTTP/2 探测）
+        // 启动后智能轻量测速（6 小时 TTL 缓存 + 省流/手动/全局代理下跳过 + 仅当优选线路变化时才重建连接池）
         lifecycleScope.launch(Dispatchers.IO) {
             delay(1500)
             try {
+                if (AppSettings.domainManual || AppSettings.routingMode != AppSettings.ROUTING_AUTO) {
+                    return@launch
+                }
+                if (NetworkManager.isDataSaverActive(applicationContext)) {
+                    return@launch
+                }
+                val now = System.currentTimeMillis()
+                val probeTtlMs = 6L * 60L * 60L * 1000L // 6 hours
+                val hasExistingSelection = !AppSettings.selectedDomain.isNullOrBlank() &&
+                    !AppSettings.selectedImageCdn.isNullOrBlank()
+                if (hasExistingSelection && (now - AppSettings.lastProbeTimestampMs) < probeTtlMs) {
+                    return@launch
+                }
+
+                val prevApi = AppSettings.selectedDomain
+                val prevCdn = AppSettings.selectedImageCdn
+
                 val apiCandidates = buildList {
                     addAll(NetworkManager.API_DOMAIN_CANDIDATES)
                     if (AppSettings.customApiDomain.isNotBlank()) add(AppSettings.customApiDomain)
@@ -87,25 +104,30 @@ class MainActivity : FragmentActivity() {
                 val apiResults = NetworkManager.probeHosts(apiCandidates, probesPerHost = 2, isImageCdn = false)
                 if (apiResults.isNotEmpty()) {
                     AppSettings.domainTestResults = DomainProbeResult.toJsonString(apiResults)
-                    if (!AppSettings.domainManual && AppSettings.routingMode == AppSettings.ROUTING_AUTO) {
-                        apiResults.firstOrNull { it.success }?.let { best ->
-                            AppSettings.selectedDomain = best.domain
-                        }
+                    apiResults.firstOrNull { it.success }?.let { best ->
+                        AppSettings.selectedDomain = best.domain
                     }
                 }
 
                 val cdnResults = NetworkManager.probeHosts(cdnCandidates, probesPerHost = 2, isImageCdn = true)
                 if (cdnResults.isNotEmpty()) {
                     AppSettings.imageCdnTestResults = DomainProbeResult.toJsonString(cdnResults)
-                    if (!AppSettings.domainManual && AppSettings.routingMode == AppSettings.ROUTING_AUTO) {
-                        cdnResults.firstOrNull { it.success }?.let { best ->
-                            AppSettings.selectedImageCdn = best.domain
-                        }
+                    cdnResults.firstOrNull { it.success }?.let { best ->
+                        AppSettings.selectedImageCdn = best.domain
                     }
                 }
 
-                NetworkManager.rebuild()
-                NetworkManager.syncToPython()
+                AppSettings.lastProbeTimestampMs = System.currentTimeMillis()
+
+                // 仅当优选结果发生实际变化时才重建连接池与 Python 会话，避免无谓驱逐热 HTTP/2 连接与内存缓存
+                val apiChanged = AppSettings.selectedDomain != prevApi
+                val cdnChanged = AppSettings.selectedImageCdn != prevCdn
+                if (apiChanged || cdnChanged) {
+                    if (cdnChanged) {
+                        NetworkManager.rebuild()
+                    }
+                    NetworkManager.syncToPython()
+                }
             } catch (_: Exception) {
             }
         }

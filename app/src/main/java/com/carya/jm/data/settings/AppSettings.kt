@@ -53,6 +53,12 @@ object AppSettings {
     private const val KEY_CUSTOM_API_DOMAIN = "custom_api_domain"
     private const val KEY_CUSTOM_IMAGE_CDN = "custom_image_cdn"
     private const val KEY_IMAGE_CDN_TEST_RESULTS = "image_cdn_test_results"
+    private const val KEY_LAST_PROBE_TIMESTAMP_MS = "last_probe_timestamp_ms"
+
+    // 省流与预加载策略
+    private const val KEY_DATA_SAVER_MODE = "data_saver_mode"
+    private const val KEY_DETAIL_PRELOAD_MODE = "detail_preload_mode"
+    private const val KEY_READER_PREFETCH_PAGES = "reader_prefetch_pages"
 
     // 下载格式与队列偏好
     private const val KEY_DEFAULT_DL_IMAGE_FORMAT = "default_dl_image_format"
@@ -84,6 +90,14 @@ object AppSettings {
     const val ROUTING_MANUAL = "manual"
 
     const val DEFAULT_DOH_URL = "https://cloudflare-dns.com/dns-query"
+
+    const val DATA_SAVER_AUTO = "auto"
+    const val DATA_SAVER_OFF = "off"
+    const val DATA_SAVER_ON = "on"
+
+    const val DETAIL_PRELOAD_OFF = "off"
+    const val DETAIL_PRELOAD_WIFI_META = "wifi_meta"
+    const val DETAIL_PRELOAD_WIFI_IMAGES = "wifi_images"
 
     @Volatile
     private var prefs: SharedPreferences? = null
@@ -296,6 +310,36 @@ object AppSettings {
             prefs().edit().putString(KEY_IMAGE_CDN_TEST_RESULTS, value).apply()
         }
 
+    /** 最近一次自动/手动测速时间戳（毫秒），用于启动 6 小时 TTL 免重复探测 */
+    var lastProbeTimestampMs: Long
+        get() = prefs().getLong(KEY_LAST_PROBE_TIMESTAMP_MS, 0L)
+        set(value) {
+            prefs().edit().putLong(KEY_LAST_PROBE_TIMESTAMP_MS, value).apply()
+        }
+
+    // ---- 省流与预加载策略 ----
+
+    /** 省流模式：auto（移动流量自动省流）/ off（关闭）/ on（始终省流） */
+    var dataSaverMode: String
+        get() = prefs().getString(KEY_DATA_SAVER_MODE, DATA_SAVER_AUTO) ?: DATA_SAVER_AUTO
+        set(value) {
+            prefs().edit().putString(KEY_DATA_SAVER_MODE, value).apply()
+        }
+
+    /** 详情页预加载策略：off（关闭）/ wifi_meta（仅 Wi-Fi 预加载目录，默认）/ wifi_images（仅 Wi-Fi 预加载前 3 页） */
+    var detailPreloadMode: String
+        get() = prefs().getString(KEY_DETAIL_PRELOAD_MODE, DETAIL_PRELOAD_WIFI_META) ?: DETAIL_PRELOAD_WIFI_META
+        set(value) {
+            prefs().edit().putString(KEY_DETAIL_PRELOAD_MODE, value).apply()
+        }
+
+    /** 阅读器滑动预加载提前页数（2 / 4 / 6 / 10，默认 6；省流模式下自动限制为 2 页） */
+    var readerPrefetchPages: Int
+        get() = prefs().getInt(KEY_READER_PREFETCH_PAGES, 6).coerceIn(2, 12)
+        set(value) {
+            prefs().edit().putInt(KEY_READER_PREFETCH_PAGES, value.coerceIn(2, 12)).apply()
+        }
+
     /** 当前生效的 API 域名（优先手动/自定义/优选） */
     fun activeApiDomain(): String? =
         selectedDomain?.trim()?.takeIf { it.isNotEmpty() }
@@ -482,6 +526,9 @@ object AppSettings {
         put(KEY_SELECTED_IMAGE_CDN, selectedImageCdn ?: "")
         put(KEY_CUSTOM_API_DOMAIN, customApiDomain)
         put(KEY_CUSTOM_IMAGE_CDN, customImageCdn)
+        put(KEY_DATA_SAVER_MODE, dataSaverMode)
+        put(KEY_DETAIL_PRELOAD_MODE, detailPreloadMode)
+        put(KEY_READER_PREFETCH_PAGES, readerPrefetchPages)
         put(KEY_STORE_ZIP_TO_DOWNLOADS, storeZipToDownloads)
         put(KEY_DEFAULT_DL_IMAGE_FORMAT, defaultDownloadImageFormat)
         put(KEY_DL_IMAGE_QUALITY, downloadImageQuality)
@@ -527,6 +574,9 @@ object AppSettings {
         }
         if (obj.has(KEY_CUSTOM_API_DOMAIN)) editor.putString(KEY_CUSTOM_API_DOMAIN, obj.optString(KEY_CUSTOM_API_DOMAIN, "").trim())
         if (obj.has(KEY_CUSTOM_IMAGE_CDN)) editor.putString(KEY_CUSTOM_IMAGE_CDN, obj.optString(KEY_CUSTOM_IMAGE_CDN, "").trim())
+        if (obj.has(KEY_DATA_SAVER_MODE)) editor.putString(KEY_DATA_SAVER_MODE, obj.optString(KEY_DATA_SAVER_MODE, DATA_SAVER_AUTO))
+        if (obj.has(KEY_DETAIL_PRELOAD_MODE)) editor.putString(KEY_DETAIL_PRELOAD_MODE, obj.optString(KEY_DETAIL_PRELOAD_MODE, DETAIL_PRELOAD_WIFI_META))
+        if (obj.has(KEY_READER_PREFETCH_PAGES)) editor.putInt(KEY_READER_PREFETCH_PAGES, obj.optInt(KEY_READER_PREFETCH_PAGES, 6).coerceIn(2, 12))
         if (obj.has(KEY_STORE_ZIP_TO_DOWNLOADS)) editor.putBoolean(KEY_STORE_ZIP_TO_DOWNLOADS, obj.optBoolean(KEY_STORE_ZIP_TO_DOWNLOADS, false))
         if (obj.has(KEY_DEFAULT_DL_IMAGE_FORMAT)) editor.putString(KEY_DEFAULT_DL_IMAGE_FORMAT, obj.optString(KEY_DEFAULT_DL_IMAGE_FORMAT, "original"))
         if (obj.has(KEY_DL_IMAGE_QUALITY)) editor.putInt(KEY_DL_IMAGE_QUALITY, obj.optInt(KEY_DL_IMAGE_QUALITY, 92).coerceIn(60, 100))

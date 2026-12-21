@@ -60,6 +60,7 @@ import coil.compose.AsyncImage
 import coil.request.ImageRequest
 import com.carya.jm.data.cache.CacheManager
 import com.carya.jm.data.model.ComicItem
+import com.carya.jm.data.network.NetworkManager
 import com.carya.jm.ui.components.BackToTopButton
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -445,9 +446,13 @@ private fun HistoryRowItem(
                 contentAlignment = Alignment.Center,
             ) {
                 if (item.coverUrl.isNotBlank()) {
+                    val coverCacheKey = remember(item.coverUrl) {
+                        NetworkManager.normalizeCoverCacheKey(item.coverUrl)
+                    }
                     AsyncImage(
                         model = ImageRequest.Builder(LocalContext.current)
                             .data(item.coverUrl)
+                            .diskCacheKey(coverCacheKey)
                             .crossfade(true)
                             .build(),
                         contentDescription = item.title,

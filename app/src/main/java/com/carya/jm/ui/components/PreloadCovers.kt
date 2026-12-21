@@ -10,14 +10,15 @@ import androidx.compose.ui.platform.LocalContext
 import coil.imageLoader
 import coil.request.Disposable
 import coil.request.ImageRequest
+import com.carya.jm.data.network.NetworkManager
 import kotlinx.coroutines.flow.conflate
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlin.math.abs
 
 /**
  * Calculates the target image size for comic cover thumbnails.
- * Returns (width, height) in pixels at 2x the display card size,
- * shared by [PreloadCovers] and [ComicCard] so cache entries match.
+ * Returns (width, height) in pixels at 1.35x the display card size (halving RAM vs 2x
+ * while staying crisp), shared by [PreloadCovers] and [ComicCard] so cache entries match.
  *
  * Layout assumptions: 20dp horizontal padding × 2 + 12dp gap.
  */
@@ -31,8 +32,8 @@ fun rememberCardImageSize(columns: Int = 2): Pair<Int, Int> {
         val totalPaddingPx = ((20 * 2 + 12) * density).toInt()
         val cardWidthPx = ((screenWidth - totalPaddingPx) / columns).coerceAtLeast(1)
         val cardHeightPx = (cardWidthPx / 0.75f).toInt()
-        val imgW = (cardWidthPx * 2).coerceAtLeast(200)
-        val imgH = (cardHeightPx * 2).coerceAtLeast(267)
+        val imgW = (cardWidthPx * 1.35f).toInt().coerceAtLeast(180)
+        val imgH = (cardHeightPx * 1.35f).toInt().coerceAtLeast(240)
         imgW to imgH
     }
 }
@@ -41,12 +42,12 @@ fun rememberCardImageSize(columns: Int = 2): Pair<Int, Int> {
  * Preloads cover images for items outside the visible viewport.
  *
  * Key optimizations:
- * - **Velocity-aware**: preload count scales with scroll speed (6→12→24→36)
+ * - **Data-saver & fling-aware**: pauses preloading during extreme flings and caps
+ *   preload ahead to 4 on metered/data-saver or 12 on Wi-Fi (down from 36)
+ * - **CDN-agnostic cache key**: shares Coil memory/disk entries across CDN host changes
  * - **Bidirectional**: preloads ahead when scrolling down, behind when up
- * - **Smart cancellation**: only cancels requests that left the preload window,
- *   in-progress requests for items still in range continue running
- * - **URL dedup**: never enqueues the same URL twice
- * - **Size-limited**: images loaded at 2× display card size, not full resolution
+ * - **Smart cancellation**: cancels requests that left the preload window
+ * - **Size-limited**: images decoded at 1.35× display card size
  */
 @Composable
 fun PreloadCovers(
@@ -88,14 +89,9 @@ fun PreloadCovers(
             val itemsPerSec = if (timeDeltaMs > 0)
                 (indexDelta.toFloat() / timeDeltaMs * 1000).toInt() else 0
 
-            // ── Dynamic preload count ──
-            //  slow (≤3/s)→6  normal (≤10/s)→12  fast (≤20/s)→24  very fast→36
-            val dynamicCount = when {
-                itemsPerSec <= 3 -> preloadCount
-                itemsPerSec <= 10 -> preloadCount * 2
-                itemsPerSec <= 20 -> preloadCount * 4
-                else -> preloadCount * 6
-            }
+            // ── Data-saver & fling throttle ──
+            val dataSaver = NetworkManager.isDataSaverActive(context)
+            val flingPauseThreshold = if (dataSaver) 12 else 25
 
             // ── Scroll direction ──
             val scrollingDown = prevLastIndex < 0 || lastVisible >= prevLastIndex
@@ -103,9 +99,24 @@ fun PreloadCovers(
             prevLastIndex = lastVisible
             prevTimeNs = nowNs
 
-            // ── Clean up completed requests (Coil's isDisposed
-            //    returns true once the underlying job finishes) ──
+            // ── Clean up completed requests ──
             activeRequests.entries.removeAll { it.value.isDisposed }
+
+            // 极速甩屏（fling）期间暂停新增预加载，避免白白拉取飞速滑过的封面浪费流量
+            if (itemsPerSec > flingPauseThreshold) {
+                activeRequests.values.forEach { it.dispose() }
+                activeRequests.clear()
+                return@collect
+            }
+
+            // ── Dynamic preload count (bounded: ≤4 in data-saver, ≤12 on Wi-Fi) ──
+            val maxPreload = if (dataSaver) 4 else 12
+            val basePreload = if (dataSaver) minOf(3, preloadCount) else minOf(6, preloadCount)
+            val dynamicCount = when {
+                itemsPerSec <= 3 -> basePreload
+                itemsPerSec <= 10 -> minOf(basePreload * 2, maxPreload)
+                else -> maxPreload
+            }
 
             // ── Calculate preload range based on direction ──
             val lastComicIndex = lastVisible - headerCount
@@ -133,13 +144,16 @@ fun PreloadCovers(
                 activeRequests.remove(url)?.dispose()
             }
 
-            // ── Enqueue new requests (deduplicated) ──
+            // ── Enqueue new requests (deduplicated, CDN-agnostic cache key) ──
             for (i in rangeStart..rangeEnd) {
                 val url = coverUrls.getOrNull(i) ?: continue
                 if (url.isBlank() || url in activeRequests) continue
+                val cacheKey = NetworkManager.normalizeCoverCacheKey(url)
 
                 val request = ImageRequest.Builder(context)
                     .data(url)
+                    .memoryCacheKey(cacheKey)
+                    .diskCacheKey(cacheKey)
                     .size(imgW, imgH)
                     .build()
                 val disposable = imageLoader.enqueue(request)

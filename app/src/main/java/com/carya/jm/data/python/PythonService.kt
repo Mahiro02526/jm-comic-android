@@ -350,6 +350,8 @@ class PythonService {
         dohEnabled: Boolean,
         dohUrl: String,
         http2Enabled: Boolean,
+        dohHosts: Map<String, String> = emptyMap(),
+        fallbackDomains: List<String> = emptyList(),
     ): JSONObject {
         val payload = JSONObject().apply {
             put("routing_mode", routingMode)
@@ -359,6 +361,14 @@ class PythonService {
             put("doh_enabled", dohEnabled)
             put("doh_url", dohUrl)
             put("http2_enabled", http2Enabled)
+            if (dohHosts.isNotEmpty()) {
+                val hostsObj = JSONObject()
+                dohHosts.forEach { (k, v) -> hostsObj.put(k, v) }
+                put("doh_hosts", hostsObj)
+            }
+            if (fallbackDomains.isNotEmpty()) {
+                put("fallback_domains", JSONArray(fallbackDomains))
+            }
         }
         return invoke("configure_network", payload)
     }

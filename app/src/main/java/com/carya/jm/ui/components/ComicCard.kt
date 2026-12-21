@@ -27,6 +27,7 @@ import androidx.compose.ui.unit.dp
 import coil.compose.AsyncImage
 import coil.compose.AsyncImagePainter
 import coil.request.ImageRequest
+import com.carya.jm.data.network.NetworkManager
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -64,12 +65,15 @@ fun ComicCard(
             ) {
                 if (coverUrl.isNotBlank()) {
                     var loaded by remember(coverUrl) { mutableStateOf(false) }
+                    val cacheKey = remember(coverUrl) { NetworkManager.normalizeCoverCacheKey(coverUrl) }
                     if (!loaded) {
                         ShimmerBox(modifier = Modifier.fillMaxSize())
                     }
                     AsyncImage(
                         model = ImageRequest.Builder(context)
                             .data(coverUrl)
+                            .memoryCacheKey(cacheKey)
+                            .diskCacheKey(cacheKey)
                             .crossfade(true)
                             .size(imgW, imgH)
                             .build(),
@@ -151,12 +155,15 @@ fun ComicRowItem(
         ) {
             if (coverUrl.isNotBlank()) {
                 var loaded by remember(coverUrl) { mutableStateOf(false) }
+                val cacheKey = remember(coverUrl) { NetworkManager.normalizeCoverCacheKey(coverUrl) }
                 if (!loaded) {
                     ShimmerBox(modifier = Modifier.fillMaxSize())
                 }
                 AsyncImage(
                     model = ImageRequest.Builder(LocalContext.current)
                         .data(coverUrl)
+                        .memoryCacheKey("${cacheKey}_row")
+                        .diskCacheKey(cacheKey)
                         .crossfade(true)
                         .build(),
                     contentDescription = title,

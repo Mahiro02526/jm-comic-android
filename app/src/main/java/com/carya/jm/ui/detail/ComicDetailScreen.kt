@@ -87,6 +87,7 @@ import com.carya.jm.data.cache.ReadingProgress
 import com.carya.jm.data.download.DownloadManager
 import com.carya.jm.data.download.DownloadProgress
 import com.carya.jm.data.download.DownloadService
+import com.carya.jm.data.network.NetworkManager
 import com.carya.jm.data.settings.AppSettings
 import com.carya.jm.ui.components.BackToTopButton
 import com.carya.jm.ui.reader.ImageDescrambler
@@ -605,9 +606,13 @@ private fun DetailHeader(
                 contentAlignment = Alignment.Center,
             ) {
                 if (detail.coverUrl.isNotBlank()) {
+                    val coverCacheKey = remember(detail.coverUrl) {
+                        NetworkManager.normalizeCoverCacheKey(detail.coverUrl)
+                    }
                     AsyncImage(
                         model = ImageRequest.Builder(LocalContext.current)
                             .data(detail.coverUrl)
+                            .diskCacheKey(coverCacheKey)
                             .crossfade(true)
                             .build(),
                         contentDescription = detail.title,

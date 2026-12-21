@@ -16,10 +16,13 @@ import com.carya.jm.data.model.parsePhotoInfo
 import com.carya.jm.data.network.NetworkManager
 import com.carya.jm.data.python.PythonService
 import com.carya.jm.data.settings.AppSettings
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
 import java.io.File
 import org.json.JSONArray
+import org.json.JSONObject
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -176,10 +179,10 @@ class ComicDetailViewModel(
     fun loadDetail() = fetchMissingDetail()
 
     /**
-     * 详情页预加载：进入详情页就开始加载本子图片，让阅读器"秒开"。
-     * 1. 拉取第一章的章节信息（暖 Python 内存缓存 + 写磁盘缓存，含首图尺寸）
-     * 2. 预下载第一章全部原图到 photos_raw（阅读器打开后只需本地解扰）
-     * 3. 预拉第二章章节信息（切章秒开）
+     * 详情页智能预加载（严格遵循省流策略与 Wi-Fi 状态）：
+     * - `off` 或省流/移动网络下：完全不预加载（0 流量消耗）
+     * - `wifi_meta`（默认）：Wi-Fi 下停留 800ms 后，仅预拉第 1 章元数据（24h 内已有缓存则跳过），不下载图片
+     * - `wifi_images`：Wi-Fi 下停留 1200ms 后，预拉第 1 章元数据并预热前 3 张原图
      * 离开详情页（onCleared）自动取消。
      */
     private fun maybeStartPreload() {
@@ -191,22 +194,41 @@ class ComicDetailViewModel(
         // 本专辑正在后台下载，避免预加载抢占带宽
         if (DownloadService.activeDownloads.value[detail.id]?.isDownloading == true) return
 
+        val mode = AppSettings.detailPreloadMode
+        if (mode == AppSettings.DETAIL_PRELOAD_OFF) return
+        val app = getApplication<Application>()
+        if (NetworkManager.isDataSaverActive(app) || !NetworkManager.isOnWifi(app)) return
+
         val first = detail.episodes.firstOrNull() ?: return
-        val second = detail.episodes.getOrNull(1)
         preloadJob = viewModelScope.launch {
-            // 1 + 2：第一章信息 + 原图预下载
+            // 防抖延迟：用户快速浏览详情即返回时直接取消，零冗余请求
+            delay(if (mode == AppSettings.DETAIL_PRELOAD_WIFI_IMAGES) 1200L else 800L)
             try {
-                val infoJson = withContext(Dispatchers.IO) {
-                    python.getPhotoInfo(first.id, cacheDir)
+                val cachedPair = withContext(Dispatchers.IO) {
+                    CacheManager.get().getCachedPhotoInfoWithFreshness(first.id)
                 }
-                val info = parsePhotoInfo(infoJson)
-                if (info != null && info.images.isNotEmpty()) {
-                    CacheManager.get().cachePhotoInfo(first.id, infoJson.toString())
-                    // 异步通过 Kotlin OkHttp HTTP/2 预热第一章前 6 张原图，不阻塞 Python GIL
+                val info = if (cachedPair != null && cachedPair.second) {
+                    parsePhotoInfo(JSONObject(cachedPair.first))
+                } else {
+                    val infoJson = withContext(Dispatchers.IO) {
+                        python.getPhotoInfo(first.id, cacheDir)
+                    }
+                    val parsed = parsePhotoInfo(infoJson)
+                    if (parsed != null && parsed.images.isNotEmpty()) {
+                        withContext(Dispatchers.IO) {
+                            CacheManager.get().cachePhotoInfo(first.id, infoJson.toString())
+                        }
+                    }
+                    parsed
+                }
+
+                if (mode == AppSettings.DETAIL_PRELOAD_WIFI_IMAGES &&
+                    info != null && info.images.isNotEmpty()
+                ) {
                     val rawDir = File(cacheDir, "photos_raw/${first.id}").also { it.mkdirs() }
                     withContext(Dispatchers.IO) {
                         coroutineScope {
-                            info.images.take(6).forEach { img ->
+                            info.images.take(3).forEach { img ->
                                 if (img.url.isNotBlank()) {
                                     launch(Dispatchers.IO) {
                                         val target = File(rawDir, img.filename)
@@ -219,21 +241,10 @@ class ComicDetailViewModel(
                         }
                     }
                 }
+            } catch (e: CancellationException) {
+                throw e
             } catch (_: Exception) {
                 // 预加载失败不影响正常使用，阅读器打开时会重新拉取
-            }
-
-            // 3：第二章信息预加载
-            if (second != null) {
-                try {
-                    val infoJson = withContext(Dispatchers.IO) {
-                        python.getPhotoInfo(second.id, cacheDir)
-                    }
-                    if (parsePhotoInfo(infoJson) != null) {
-                        CacheManager.get().cachePhotoInfo(second.id, infoJson.toString())
-                    }
-                } catch (_: Exception) {
-                }
             }
         }
     }

@@ -385,6 +385,24 @@ class CacheManager private constructor(private val cacheDir: File) {
         return if (file.exists()) file.readText() else null
     }
 
+    /**
+     * 读取章节元数据缓存并判断是否仍在有效期内（默认 24 小时），
+     * 有效期内无需每次翻章都重复请求远端 getPhotoInfo API。
+     */
+    fun getCachedPhotoInfoWithFreshness(
+        photoId: String,
+        maxAgeMs: Long = 24L * 3600L * 1000L,
+    ): Pair<String, Boolean>? {
+        val file = try {
+            safeChild(photosDir, "${safeSegment(photoId)}.json")
+        } catch (_: Exception) {
+            return null
+        }
+        if (!file.exists()) return null
+        val ageMs = (System.currentTimeMillis() - file.lastModified()).coerceAtLeast(0L)
+        return file.readText() to (ageMs < maxAgeMs)
+    }
+
     // ---- Smart LRU reading cache management ----
 
     private fun imageCacheDirs(): List<File> {

@@ -1,8 +1,8 @@
 package com.carya.jm.data.update
 
+import com.carya.jm.data.network.NetworkManager
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
-import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.json.JSONObject
 import java.io.IOException
@@ -20,7 +20,7 @@ object UpdateChecker {
     private const val LATEST_RELEASE_URL =
         "https://api.github.com/repos/Mahiro02526/jm-comic-android/releases/latest"
 
-    private val client: OkHttpClient = OkHttpClient.Builder()
+    private fun httpClient() = NetworkManager.apiClient.newBuilder()
         .connectTimeout(10, TimeUnit.SECONDS)
         .readTimeout(15, TimeUnit.SECONDS)
         .build()
@@ -33,7 +33,7 @@ object UpdateChecker {
             .get()
             .build()
 
-        client.newCall(request).execute().use { response ->
+        httpClient().newCall(request).execute().use { response ->
             if (!response.isSuccessful) {
                 throw IOException("GitHub API HTTP ${response.code}")
             }

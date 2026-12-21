@@ -68,7 +68,9 @@ _routing_mode = "auto"  # auto | direct | proxy_all | split_api_proxy | split_im
 _doh_enabled = False
 _doh_url = "https://cloudflare-dns.com/dns-query"
 _http2_enabled = True
-_doh_cache = {}      # {host: (ip_str, expires_ts)}
+_doh_cache = {}      # {(endpoint, host): (ip_str, expires_ts)}
+_doh_session = None  # persistent curl_cffi.requests.Session for DoH lookups
+_fallback_domains = []  # healthy probed API domains ordered by latency
 _doh_lock = threading.Lock()
 _state_lock = threading.RLock()
 
@@ -105,8 +107,27 @@ def _rewrite_image_url(url: str) -> str:
     return url
 
 
+def _get_doh_session():
+    """Return a lazily-created persistent curl_cffi Session for DoH lookups."""
+    global _doh_session
+    if _doh_session is None:
+        from curl_cffi import requests as cffi_requests
+        _doh_session = cffi_requests.Session()
+    return _doh_session
+
+
+def _close_doh_session():
+    global _doh_session
+    if _doh_session is not None:
+        try:
+            _doh_session.close()
+        except Exception:
+            pass
+        _doh_session = None
+
+
 def _resolve_via_doh(hostname: str, doh_url: str = None, timeout: float = 3.5):
-    """Resolve a public hostname to an IPv4 address using DoH (DNS-JSON)."""
+    """Resolve a public hostname to an IPv4 address using DoH (checks Kotlin-seeded cache first)."""
     import time
     host = (hostname or "").strip().lower()
     if not host or not _is_valid_public_domain(host):
@@ -123,8 +144,8 @@ def _resolve_via_doh(hostname: str, doh_url: str = None, timeout: float = 3.5):
             return cached[0]
 
     try:
-        from curl_cffi import requests as cffi_requests
-        resp = cffi_requests.get(
+        sess = _get_doh_session()
+        resp = sess.get(
             endpoint,
             params={"name": host, "type": "A"},
             headers={"Accept": "application/dns-json"},
@@ -237,26 +258,67 @@ def _close_client_session(client):
         pass
 
 
-def _call_api(api_func, *args, **kwargs):
-    """Call a jmcomic API function with automatic domain fallback.
+def _is_non_retryable_api_error(exc: Exception) -> bool:
+    """Return True for logical/auth/4xx errors where rotating API domains would only waste quota."""
+    msg = str(exc or "").lower()
+    non_retry_tokens = (
+        "400", "401", "403", "404", "not found", "unauthorized",
+        "不存在", "未找到", "登入", "登录", "登錄", "密码", "密碼",
+        "password", "invalid", "参数", "參數", "cookie",
+    )
+    return any(tok in msg for tok in non_retry_tokens)
 
-    If the call fails (e.g., the domain override from test_domains is bad),
-    clear the override, recreate the client, and retry once.
+
+def _call_api(api_func, *args, **kwargs):
+    """Call a jmcomic API function with smart, cookie-preserving domain failover.
+
+    - Never retries or drops sessions on 4xx / auth / not-found errors.
+    - On network/timeout/5xx errors, rotates to the next healthy domain in
+      ``_fallback_domains`` (falling back to default list only as last resort)
+      while preserving live session cookies and ``_username``.
     """
-    global _best_domain, _jm_client
+    global _best_domain, _jm_client, _jm_option
     client = _ensure_client()
     try:
         return api_func(client, *args, **kwargs)
     except Exception as first_exc:
-        # The domain override might be causing the failure.
-        # Clear it and recreate the client with default domains.
-        _best_domain = None
-        _jm_client = None
-        try:
-            client = _ensure_client()
-            return api_func(client, *args, **kwargs)
-        except Exception:
-            raise first_exc
+        if _is_non_retryable_api_error(first_exc):
+            raise
+
+        with _state_lock:
+            saved_cookies = None
+            try:
+                saved_cookies = dict(client["cookies"])
+            except Exception:
+                saved_cookies = None
+
+            current = _best_domain
+            next_domain = None
+            for cand in _fallback_domains:
+                if cand and cand != current and _is_valid_public_domain(cand):
+                    next_domain = cand
+                    break
+
+            _close_client_session(_jm_client)
+            _best_domain = next_domain
+            _jm_client = None
+            _jm_option = None
+
+            try:
+                fresh = _ensure_client()
+                if saved_cookies:
+                    try:
+                        fresh["cookies"] = saved_cookies
+                    except Exception:
+                        pass
+                if _username:
+                    try:
+                        fresh._username = _username
+                    except Exception:
+                        pass
+                return api_func(fresh, *args, **kwargs)
+            except Exception:
+                raise first_exc
 
 
 def health_check() -> str:
@@ -492,6 +554,7 @@ def logout(_payload: dict) -> str:
     global _jm_option, _jm_client, _username, _user_info
     with _state_lock:
         _close_client_session(_jm_client)
+        _close_doh_session()
         _jm_client = None
         _jm_option = None
         _username = None
@@ -1765,9 +1828,13 @@ def test_domains(payload: dict) -> str:
 
 
 def configure_network(payload: dict) -> str:
-    """Apply full network routing configuration (routing_mode, proxy, API/CDN domains, DoH, HTTP/2)."""
+    """Apply full network routing configuration (with Kotlin-seeded DoH IPs & healthy fallbacks).
+
+    Preserves the warm client session when effective transport settings haven't changed.
+    """
+    import time
     global _routing_mode, _proxy_url, _best_domain, _image_cdn
-    global _doh_enabled, _doh_url, _http2_enabled, _jm_client, _jm_option
+    global _doh_enabled, _doh_url, _http2_enabled, _jm_client, _jm_option, _fallback_domains
 
     routing_mode = str(payload.get("routing_mode", _routing_mode) or "auto").strip().lower()
     if routing_mode not in ("auto", "direct", "proxy_all", "split_api_proxy", "split_img_proxy", "manual"):
@@ -1795,39 +1862,78 @@ def configure_network(payload: dict) -> str:
 
     http2_enabled = bool(payload.get("http2_enabled", _http2_enabled))
 
+    raw_fallbacks = payload.get("fallback_domains")
+    clean_fallbacks = None
+    if isinstance(raw_fallbacks, list):
+        clean_fallbacks = [
+            str(d).strip() for d in raw_fallbacks
+            if isinstance(d, str) and _is_valid_public_domain(d.strip())
+        ]
+
+    raw_doh_hosts = payload.get("doh_hosts")
+    seeded_hosts = {}
+    if isinstance(raw_doh_hosts, dict):
+        for h, ip in raw_doh_hosts.items():
+            host_str = str(h or "").strip().lower()
+            ip_str = str(ip or "").strip()
+            if _is_valid_public_domain(host_str):
+                try:
+                    ipaddress.ip_address(ip_str)
+                    seeded_hosts[host_str] = ip_str
+                except ValueError:
+                    pass
+
     with _state_lock:
-        saved_cookies = None
-        if _jm_client is not None:
+        new_proxy = raw_proxy or None
+        new_domain = api_domain if api_domain else (None if "api_domain" in payload else _best_domain)
+        new_cdn = image_cdn or None
+        new_doh_url = doh_url if doh_url else _doh_url
+
+        transport_changed = (
+            routing_mode != _routing_mode
+            or new_proxy != _proxy_url
+            or new_domain != _best_domain
+            or doh_enabled != _doh_enabled
+            or new_doh_url != _doh_url
+            or http2_enabled != _http2_enabled
+        )
+
+        _routing_mode = routing_mode
+        _proxy_url = new_proxy
+        _best_domain = new_domain
+        _image_cdn = new_cdn
+        _doh_enabled = doh_enabled
+        _doh_url = new_doh_url
+        _http2_enabled = http2_enabled
+        if clean_fallbacks is not None:
+            _fallback_domains = clean_fallbacks
+
+        now = time.time()
+        with _doh_lock:
+            if transport_changed:
+                _doh_cache.clear()
+                _close_doh_session()
+            for h, ip_str in seeded_hosts.items():
+                _doh_cache[(_doh_url, h)] = (ip_str, now + 600)
+
+        # 仅在底层传输参数实际变化时才重建客户端，避免无谓关闭热连接
+        if transport_changed and _jm_client is not None:
+            saved_cookies = None
             try:
                 saved_cookies = dict(_jm_client["cookies"])
             except Exception:
                 saved_cookies = None
             _close_client_session(_jm_client)
-
-        _routing_mode = routing_mode
-        _proxy_url = raw_proxy or None
-        if api_domain:
-            _best_domain = api_domain
-        elif "api_domain" in payload and not api_domain:
-            _best_domain = None
-        _image_cdn = image_cdn or None
-        _doh_enabled = doh_enabled
-        if doh_url:
-            _doh_url = doh_url
-        _http2_enabled = http2_enabled
-        with _doh_lock:
-            _doh_cache.clear()
-
-        _jm_client = None
-        _jm_option = None
-        if saved_cookies is not None:
-            try:
-                client = _ensure_client()
-                client["cookies"] = saved_cookies
-                if _username:
-                    client._username = _username
-            except Exception:
-                pass
+            _jm_client = None
+            _jm_option = None
+            if saved_cookies is not None:
+                try:
+                    client = _ensure_client()
+                    client["cookies"] = saved_cookies
+                    if _username:
+                        client._username = _username
+                except Exception:
+                    pass
 
     return json.dumps({
         "ok": True,
@@ -1838,6 +1944,7 @@ def configure_network(payload: dict) -> str:
         "doh_enabled": _doh_enabled,
         "doh_url": _doh_url,
         "http2_enabled": _http2_enabled,
+        "rebuilt": transport_changed,
     })
 
 

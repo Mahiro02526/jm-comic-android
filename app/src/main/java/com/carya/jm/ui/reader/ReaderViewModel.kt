@@ -39,17 +39,14 @@ private const val DEFAULT_ASPECT_RATIO = 2f / 3f
 /** Number of images to fetch/extract concurrently per batch. */
 private const val BATCH_SIZE = 4
 
-/** How far ahead of current position to prefetch. */
-private const val PREFETCH_AHEAD = 10
-
 /** How far behind current position to backfill. */
 private const val PREFETCH_BEHIND = 2
 
 /** 解扰/裁切并发数：平衡解码速度与内存峰值。 */
 private const val DESCRAMBLE_WORKERS = 2
 
-/** 阅读第 N 章时，异步预加载第 N+1 章的前几张图片。 */
-private const val PRELOAD_NEXT_CHAPTER_IMAGES = 6
+/** 接近章尾时，异步预加载下一章的前几张图片（由 6 降为 3，省流且够首屏秒开）。 */
+private const val PRELOAD_NEXT_CHAPTER_IMAGES = 3
 
 /** State of a single page image in the reader. */
 sealed class ReaderImageState {
@@ -108,6 +105,7 @@ class ReaderViewModel(
 
     private var defaultAspectRatio: Float = DEFAULT_ASPECT_RATIO
     private var currentVisibleIndex: Int = 0
+    private var lastJobAnchorIndex: Int = -1
     private var currentPhotoImages: List<PhotoImageInfo> = emptyList()
     private var currentLocalSource: LocalPageSource? = null
     private var pendingIndices: List<Int> = emptyList()
@@ -148,13 +146,16 @@ class ReaderViewModel(
     fun updateVisibleIndex(index: Int) {
         val total = _state.value.images.size
         val clamped = if (total > 0) index.coerceIn(0, total - 1) else index.coerceAtLeast(0)
+        val chapterId = _state.value.currentEpisodeId
         if (clamped != currentVisibleIndex) {
             currentVisibleIndex = clamped
             reprioritizeIfNeeded()
         }
+        if (currentLocalSource == null && chapterId.isNotBlank() && total > 0) {
+            maybePreloadNextChapter(chapterId, clamped, total)
+        }
         if (AppSettings.incognitoMode) return
 
-        val chapterId = _state.value.currentEpisodeId
         if (total > 0 && chapterId.isNotBlank() &&
             (chapterId != lastSavedChapterId || clamped != lastSavedPageIndex)
         ) {
@@ -256,11 +257,12 @@ class ReaderViewModel(
                 val loadedOffline = tryLoadOfflineAsync(newPhotoId, savedPage)
                 if (loadedOffline) return@launch
 
-                // 2. 在 IO 线程检查在线章节元数据缓存
-                val cachedJson = withContext(Dispatchers.IO) {
-                    CacheManager.get().getCachedPhotoInfo(newPhotoId)
+                // 2. 在 IO 线程检查在线章节元数据缓存（24h 内新鲜缓存免重复请求 API）
+                val cachedPair = withContext(Dispatchers.IO) {
+                    CacheManager.get().getCachedPhotoInfoWithFreshness(newPhotoId)
                 }
-                if (cachedJson != null) {
+                if (cachedPair != null) {
+                    val (cachedJson, isFresh) = cachedPair
                     val cachedInfo = try {
                         parsePhotoInfo(JSONObject(cachedJson))
                     } catch (_: Exception) {
@@ -268,7 +270,9 @@ class ReaderViewModel(
                     }
                     if (cachedInfo != null && cachedInfo.images.isNotEmpty()) {
                         applyPhotoInfoAsync(newPhotoId, cachedInfo, initialPage = savedPage, bumpNonce = true)
-                        refreshPhotoInfo(newPhotoId)
+                        if (!isFresh) {
+                            refreshPhotoInfo(newPhotoId)
+                        }
                         return@launch
                     }
                 }
@@ -495,12 +499,14 @@ class ReaderViewModel(
     }
 
     private fun startLocalLazyLoader(photoId: String, source: LocalPageSource) {
+        lastJobAnchorIndex = currentVisibleIndex
         downloadJob = viewModelScope.launch {
             while (pendingIndices.isNotEmpty()) {
                 if (_state.value.currentEpisodeId != photoId) return@launch
                 val batchSize = if (source is LocalPageSource.PdfBook) 2 else BATCH_SIZE
-                val batch = buildPriorityBatch(pendingIndices, batchSize)
+                val batch = buildWindowBatch(pendingIndices, batchSize, restrictToWindow = true)
                 if (batch.isEmpty()) break
+                lastJobAnchorIndex = currentVisibleIndex
 
                 coroutineScope {
                     batch.forEach { pageIndex ->
@@ -711,7 +717,18 @@ class ReaderViewModel(
             startAsyncBatchDownloads(newPhotoId)
         }
 
-        preloadNextChapter(newPhotoId)
+        maybePreloadNextChapter(newPhotoId, clampedPage, imageStates.size)
+    }
+
+    /** 仅当读者阅读至本章 70%（或距章尾 ≤ 5 页）且未开启省流时，才触发下一章预加载。 */
+    private fun maybePreloadNextChapter(currentPhotoId: String, visibleIndex: Int, totalPages: Int) {
+        if (totalPages <= 1) return
+        if (NetworkManager.isDataSaverActive(getApplication())) return
+        val nearEnd = visibleIndex >= (totalPages * 0.7f).toInt() ||
+            (totalPages > 5 && totalPages - 1 - visibleIndex <= 5)
+        if (nearEnd) {
+            preloadNextChapter(currentPhotoId)
+        }
     }
 
     private fun preloadNextChapter(currentPhotoId: String) {
@@ -725,10 +742,18 @@ class ReaderViewModel(
 
         viewModelScope.launch(Dispatchers.IO) {
             try {
-                val infoJson = python.getPhotoInfo(next.id, cacheDir)
-                val info = parsePhotoInfo(infoJson) ?: return@launch
+                val cachedPair = CacheManager.get().getCachedPhotoInfoWithFreshness(next.id)
+                val info = if (cachedPair != null && cachedPair.second) {
+                    parsePhotoInfo(JSONObject(cachedPair.first))
+                } else {
+                    val infoJson = python.getPhotoInfo(next.id, cacheDir)
+                    val parsed = parsePhotoInfo(infoJson)
+                    if (parsed != null && parsed.images.isNotEmpty()) {
+                        CacheManager.get().cachePhotoInfo(next.id, infoJson.toString())
+                    }
+                    parsed
+                } ?: return@launch
                 if (info.images.isEmpty()) return@launch
-                CacheManager.get().cachePhotoInfo(next.id, infoJson.toString())
 
                 val rawDir = File(cacheDir, "photos_raw/${next.id}").also { it.mkdirs() }
                 val firstN = info.images.take(PRELOAD_NEXT_CHAPTER_IMAGES)
@@ -750,12 +775,14 @@ class ReaderViewModel(
     }
 
     private fun startAsyncBatchDownloads(photoId: String) {
+        lastJobAnchorIndex = currentVisibleIndex
         downloadJob = viewModelScope.launch {
             while (pendingIndices.isNotEmpty()) {
                 if (_state.value.currentEpisodeId != photoId) return@launch
 
-                val batch = buildPriorityBatch(pendingIndices, BATCH_SIZE)
+                val batch = buildWindowBatch(pendingIndices, BATCH_SIZE, restrictToWindow = true)
                 if (batch.isEmpty()) break
+                lastJobAnchorIndex = currentVisibleIndex
 
                 coroutineScope {
                     batch.forEach { pageIndex ->
@@ -851,48 +878,84 @@ class ReaderViewModel(
         }
     }
 
-    private fun buildPriorityBatch(pending: List<Int>, maxSize: Int): List<Int> {
+    private fun activeWindowBounds(): Pair<Int, Int> {
+        val app = getApplication<Application>()
+        val ahead = NetworkManager.effectivePrefetchAhead(app)
+        val behind = if (NetworkManager.isDataSaverActive(app)) 1 else PREFETCH_BEHIND
+        val cur = currentVisibleIndex
+        return maxOf(0, cur - behind) to (cur + ahead)
+    }
+
+    /**
+     * 滑动窗口批次构建器：
+     * 仅抓取当前可视页 `[current - behind, current + ahead]` 窗口内未就绪的页面，
+     * 绝不把整章几十/上百页全部拉完，避免用户中途退出时浪费大量流量与配额。
+     */
+    private fun buildWindowBatch(
+        pending: List<Int>,
+        maxSize: Int,
+        restrictToWindow: Boolean,
+    ): List<Int> {
         if (pending.isEmpty()) return emptyList()
 
+        val (winStart, winEnd) = activeWindowBounds()
         val current = currentVisibleIndex
         val result = mutableListOf<Int>()
-        val remaining = pending.toMutableList()
+        val pendingSet = pending.toHashSet()
 
-        for (i in current..(current + PREFETCH_AHEAD)) {
-            if (i in remaining && result.size < maxSize) {
+        for (i in current..winEnd) {
+            if (i in pendingSet && result.size < maxSize) {
                 result.add(i)
-                remaining.remove(i)
+                pendingSet.remove(i)
             }
         }
 
-        for (i in maxOf(0, current - PREFETCH_BEHIND) until current) {
-            if (i in remaining && result.size < maxSize) {
+        for (i in winStart until current) {
+            if (i in pendingSet && result.size < maxSize) {
                 result.add(i)
-                remaining.remove(i)
+                pendingSet.remove(i)
             }
         }
 
-        while (result.size < maxSize && remaining.isNotEmpty()) {
-            result.add(remaining.first())
-            remaining.removeAt(0)
+        if (!restrictToWindow && result.size < maxSize) {
+            for (i in pending) {
+                if (i in pendingSet && result.size < maxSize) {
+                    result.add(i)
+                    pendingSet.remove(i)
+                }
+            }
         }
 
         return result
     }
 
     private fun reprioritizeIfNeeded() {
-        if (pendingIndices.isEmpty()) return
         val photoId = _state.value.currentEpisodeId
-        pendingIndices = _state.value.images
+        if (photoId.isBlank()) return
+        val (winStart, winEnd) = activeWindowBounds()
+        val loadingIndices = _state.value.images
             .filterIsInstance<ReaderImageState.Loading>()
             .map { it.index }
-        if (pendingIndices.isEmpty()) return
-        downloadJob?.cancel()
-        val local = currentLocalSource
-        if (local != null) {
-            startLocalLazyLoader(photoId, local)
-        } else {
-            startAsyncBatchDownloads(photoId)
+        pendingIndices = loadingIndices
+        if (loadingIndices.isEmpty()) return
+
+        val hasLoadingInWindow = loadingIndices.any { it in winStart..winEnd }
+        if (!hasLoadingInWindow) return
+
+        val isRunning = downloadJob?.isActive == true
+        val windowAhead = (winEnd - currentVisibleIndex).coerceAtLeast(2)
+        val jumpedFar = lastJobAnchorIndex >= 0 &&
+            kotlin.math.abs(currentVisibleIndex - lastJobAnchorIndex) > maxOf(4, windowAhead)
+
+        // 仅在窗口休眠或大幅拖动进度条跳转时重启任务，避免正常逐页翻阅时频繁取消在途下载
+        if (!isRunning || jumpedFar) {
+            if (jumpedFar) downloadJob?.cancel()
+            val local = currentLocalSource
+            if (local != null) {
+                startLocalLazyLoader(photoId, local)
+            } else {
+                startAsyncBatchDownloads(photoId)
+            }
         }
     }
 
