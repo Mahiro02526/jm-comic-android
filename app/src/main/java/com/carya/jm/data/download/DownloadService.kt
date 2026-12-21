@@ -357,6 +357,7 @@ class DownloadService : Service() {
                 val d = File(offlineDir, ep.id)
                 if (d.isDirectory) ep to d else null
             }
+            val exportCtx = coroutineContext
             ComicExporter.exportChaptersToDownloads(
                 context = applicationContext,
                 title = title,
@@ -364,7 +365,7 @@ class DownloadService : Service() {
                 chapterDirs = chapterDirs,
                 exportFormat = exportFormat,
                 perChapter = exportPerChapter,
-                isCancelled = { !coroutineContext.isActive },
+                isCancelled = { !exportCtx.isActive },
                 onProgress = { exp ->
                     val prevExp = progressMap[albumId] ?: DownloadProgress(albumId = albumId, title = title)
                     updateProgress(albumId, prevExp.copy(chapterTitle = exp.message))
