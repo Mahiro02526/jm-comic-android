@@ -30,10 +30,26 @@ data class DownloadProgress(
     val totalChapters: Int = 0,
     val chapterTitle: String = "",
     val downloadedImages: Int = 0,
+    val processedImages: Int = 0,
     val totalImages: Int = 0,
     val error: String? = null,
     val completed: Boolean = false,
-)
+) {
+    /** Strictly monotonic overall progress fraction in [0f, 1f] combining download (70%) + local processing (30%). */
+    val overallProgress: Float
+        get() {
+            if (completed) return 1f
+            if (totalImages > 0) {
+                val dl = downloadedImages.coerceIn(0, totalImages)
+                val proc = processedImages.coerceIn(0, totalImages)
+                return ((dl * 0.7f + proc * 0.3f) / totalImages.toFloat()).coerceIn(0f, 1f)
+            }
+            if (totalChapters > 0) {
+                return (currentChapter.toFloat() / totalChapters.toFloat()).coerceIn(0f, 1f)
+            }
+            return 0f
+        }
+}
 
 data class ChapterStorageInfo(
     val episode: Episode,

@@ -723,15 +723,26 @@ private fun DownloadingItem(
                 )
                 Spacer(modifier = Modifier.height(6.dp))
                 if (progress.totalImages > 0) {
+                    val pct = (progress.overallProgress * 100f).toInt().coerceIn(0, 100)
                     LinearProgressIndicator(
-                        progress = {
-                            (progress.downloadedImages.toFloat() / progress.totalImages.toFloat()).coerceIn(0f, 1f)
-                        },
+                        progress = { progress.overallProgress },
                         modifier = Modifier.fillMaxWidth(),
                     )
                     Spacer(modifier = Modifier.height(4.dp))
+                    val statusLine = when {
+                        progress.completed ->
+                            "已完成 ${progress.processedImages.coerceAtLeast(progress.downloadedImages)}/${progress.totalImages} 张 · 100%"
+                        progress.chapterTitle.startsWith("正在处理") ->
+                            "已处理 ${progress.processedImages}/${progress.totalImages} 张 · $pct%"
+                        progress.chapterTitle.startsWith("正在导出") ->
+                            "${progress.chapterTitle} · $pct%"
+                        progress.processedImages > 0 ->
+                            "下载 ${progress.downloadedImages}/${progress.totalImages} · 处理 ${progress.processedImages} · 第 ${progress.currentChapter.coerceAtLeast(1)}/${progress.totalChapters} 章 ($pct%)"
+                        else ->
+                            "下载 ${progress.downloadedImages}/${progress.totalImages} 张 · 第 ${progress.currentChapter.coerceAtLeast(1)}/${progress.totalChapters} 章 ($pct%)"
+                    }
                     Text(
-                        text = "${progress.downloadedImages}/${progress.totalImages} 张 · 第 ${progress.currentChapter}/${progress.totalChapters} 章",
+                        text = statusLine,
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )

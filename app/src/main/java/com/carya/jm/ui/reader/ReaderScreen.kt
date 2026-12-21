@@ -38,6 +38,7 @@ import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.systemGestureExclusion
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
@@ -80,6 +81,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
@@ -208,9 +210,19 @@ fun ReaderScreen(
     var isDraggingSlider by remember { mutableStateOf(false) }
     var sliderDragPage by remember { mutableFloatStateOf(0f) }
 
-    // Scroll to resumed / initial page when a chapter loads
-    LaunchedEffect(state.chapterLoadNonce, readerMode) {
-        if (!state.isLoading && state.images.isNotEmpty()) {
+    // Track which chapter load nonce has finished initial positioning so snapshotFlow
+    // never emits a stale page 0 before scrollToPage/scrollToItem settles.
+    var lastAppliedNonce by remember { mutableIntStateOf(-1) }
+    var positionSynced by remember { mutableStateOf(false) }
+
+    // 1. Scroll to resumed / initial page ONCE when a new chapter finishes loading
+    LaunchedEffect(state.chapterLoadNonce, state.isLoading) {
+        if (state.isLoading) {
+            positionSynced = false
+            return@LaunchedEffect
+        }
+        if (state.images.isNotEmpty() && state.chapterLoadNonce != lastAppliedNonce) {
+            positionSynced = false
             val target = state.initialPageIndex.coerceIn(0, state.images.lastIndex)
             zoomScale = 1f
             zoomOffset = Offset.Zero
@@ -220,15 +232,37 @@ fun ReaderScreen(
             } else {
                 pagerState.scrollToPage(target)
             }
+            lastAppliedNonce = state.chapterLoadNonce
+            positionSynced = true
         }
     }
 
-    // Sync visible page index -> ViewModel (download prioritization + reading progress save)
-    LaunchedEffect(listState, state.currentEpisodeId, readerMode, totalPages) {
-        if (readerMode == AppSettings.READER_VERTICAL) {
+    // 2. Preserve the user's CURRENT page when toggling Vertical / LTR / RTL reading mode
+    var lastReaderMode by remember { mutableStateOf(readerMode) }
+    LaunchedEffect(readerMode) {
+        if (readerMode != lastReaderMode) {
+            lastReaderMode = readerMode
+            if (!state.isLoading && state.images.isNotEmpty()) {
+                positionSynced = false
+                val keepPage = currentPageIndex.coerceIn(0, state.images.lastIndex)
+                zoomScale = 1f
+                zoomOffset = Offset.Zero
+                if (readerMode == AppSettings.READER_VERTICAL) {
+                    listState.scrollToItem(keepPage)
+                } else {
+                    pagerState.scrollToPage(keepPage)
+                }
+                positionSynced = true
+            }
+        }
+    }
+
+    // Sync visible page index -> ViewModel (only after initial chapter position has settled)
+    LaunchedEffect(listState, state.currentEpisodeId, readerMode, totalPages, positionSynced) {
+        if (positionSynced && readerMode == AppSettings.READER_VERTICAL) {
             snapshotFlow { listState.firstVisibleItemIndex }
                 .collect { idx ->
-                    if (totalPages > 0) {
+                    if (totalPages > 0 && lastAppliedNonce == state.chapterLoadNonce) {
                         val clamped = idx.coerceIn(0, totalPages - 1)
                         currentPageIndex = clamped
                         viewModel.updateVisibleIndex(clamped)
@@ -237,11 +271,11 @@ fun ReaderScreen(
         }
     }
 
-    LaunchedEffect(pagerState, state.currentEpisodeId, readerMode, totalPages) {
-        if (readerMode != AppSettings.READER_VERTICAL) {
+    LaunchedEffect(pagerState, state.currentEpisodeId, readerMode, totalPages, positionSynced) {
+        if (positionSynced && readerMode != AppSettings.READER_VERTICAL) {
             snapshotFlow { pagerState.currentPage }
                 .collect { page ->
-                    if (totalPages > 0) {
+                    if (totalPages > 0 && lastAppliedNonce == state.chapterLoadNonce) {
                         val clamped = page.coerceIn(0, totalPages - 1)
                         currentPageIndex = clamped
                         viewModel.updateVisibleIndex(clamped)
@@ -313,6 +347,10 @@ fun ReaderScreen(
     val prevEp = viewModel.prevEpisode()
     val nextEp = viewModel.nextEpisode()
 
+    val latestReaderMode by rememberUpdatedState(readerMode)
+    val latestTotalPages by rememberUpdatedState(totalPages)
+    val latestContainerSize by rememberUpdatedState(containerSize)
+
     Box(
         modifier = Modifier
             .fillMaxSize()
@@ -330,8 +368,8 @@ fun ReaderScreen(
                             val panChange = event.calculatePan()
                             val newScale = (zoomScale * zoomChange).coerceIn(1f, 3.5f)
                             if (pointerCount >= 2 || newScale > 1.01f) {
-                                val maxX = (containerSize.width * (newScale - 1f)) / 2f
-                                val maxY = (containerSize.height * (newScale - 1f)) / 2f
+                                val maxX = (latestContainerSize.width * (newScale - 1f)) / 2f
+                                val maxY = (latestContainerSize.height * (newScale - 1f)) / 2f
                                 zoomScale = newScale
                                 zoomOffset = if (newScale <= 1.01f) {
                                     Offset.Zero
@@ -349,8 +387,8 @@ fun ReaderScreen(
                     } while (event.changes.any { it.pressed })
                 }
             }
-            // Tap zones + double-tap zoom
-            .pointerInput(readerMode, totalPages, containerSize) {
+            // Tap zones + double-tap zoom (stable Unit key so inset/size changes never cancel an in-flight swipe)
+            .pointerInput(Unit) {
                 detectTapGestures(
                     onDoubleTap = {
                         if (zoomScale > 1.05f) {
@@ -362,25 +400,31 @@ fun ReaderScreen(
                         }
                     },
                     onTap = { tapOffset ->
-                        val width = containerSize.width.toFloat().coerceAtLeast(1f)
+                        val mode = latestReaderMode
+                        val pages = latestTotalPages
+                        if (mode != AppSettings.READER_VERTICAL && pagerState.isScrollInProgress) {
+                            return@detectTapGestures
+                        }
+                        val width = latestContainerSize.width.toFloat().coerceAtLeast(1f)
                         val relX = tapOffset.x / width
-                        if (readerMode == AppSettings.READER_VERTICAL) {
+                        if (mode == AppSettings.READER_VERTICAL) {
                             // Center 60% toggles toolbar — prevents accidental triggers at screen edges
                             if (relX in 0.2f..0.8f) {
                                 uiVisible = !uiVisible
                             }
                         } else {
                             // Paged mode: left/right 25% turn pages, center 50% toggles toolbar
-                            val isRtl = readerMode == AppSettings.READER_PAGED_RTL
+                            val isRtl = mode == AppSettings.READER_PAGED_RTL
+                            val basePage = pagerState.settledPage.coerceIn(0, (pages - 1).coerceAtLeast(0))
                             when {
                                 relX < 0.25f -> {
                                     val delta = if (isRtl) 1 else -1
-                                    val target = (pagerState.currentPage + delta).coerceIn(0, (totalPages - 1).coerceAtLeast(0))
+                                    val target = (basePage + delta).coerceIn(0, (pages - 1).coerceAtLeast(0))
                                     scope.launch { pagerState.animateScrollToPage(target) }
                                 }
                                 relX > 0.75f -> {
                                     val delta = if (isRtl) -1 else 1
-                                    val target = (pagerState.currentPage + delta).coerceIn(0, (totalPages - 1).coerceAtLeast(0))
+                                    val target = (basePage + delta).coerceIn(0, (pages - 1).coerceAtLeast(0))
                                     scope.launch { pagerState.animateScrollToPage(target) }
                                 }
                                 else -> uiVisible = !uiVisible
@@ -474,9 +518,11 @@ fun ReaderScreen(
                                 }
                             }
                         }
-                    } else {
+                    } else if (state.images.isNotEmpty()) {
                         HorizontalPager(
                             state = pagerState,
+                            key = { it },
+                            beyondViewportPageCount = 1,
                             reverseLayout = readerMode == AppSettings.READER_PAGED_RTL,
                             userScrollEnabled = zoomScale <= 1.05f,
                             modifier = Modifier.fillMaxSize(),
@@ -498,6 +544,26 @@ fun ReaderScreen(
                     }
                 }
             }
+        }
+
+        // ---- Edge system-gesture exclusion in Paged mode (prevents right/left edge swipes from
+        //      triggering Android System Back or cancelling HorizontalPager mid-swipe; top/bottom corners
+        //      still allow system back gestures) ----
+        if (readerMode != AppSettings.READER_VERTICAL && !state.isLoading && state.error == null) {
+            Box(
+                modifier = Modifier
+                    .align(Alignment.CenterEnd)
+                    .width(40.dp)
+                    .height(200.dp)
+                    .systemGestureExclusion(),
+            )
+            Box(
+                modifier = Modifier
+                    .align(Alignment.CenterStart)
+                    .width(40.dp)
+                    .height(200.dp)
+                    .systemGestureExclusion(),
+            )
         }
 
         // ---- Warm eye-care filter overlay (non-interactive passthrough) ----

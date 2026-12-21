@@ -50,6 +50,7 @@ class DownloadService : Service() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val jobs = mutableMapOf<String, Job>()
     private val progressMap = ConcurrentHashMap<String, DownloadProgress>()
+    private val progressLock = Any()
     private val runningCount = AtomicInteger(0)
     private lateinit var notificationManager: NotificationManager
 
@@ -185,8 +186,25 @@ class DownloadService : Service() {
 
     private fun updateProgress(albumId: String, progress: DownloadProgress) {
         if (albumId.isBlank()) return
-        progressMap[albumId] = progress
-        publishMap()
+        synchronized(progressLock) {
+            progressMap[albumId] = progress
+            publishMap()
+        }
+    }
+
+    /** Atomically transforms [DownloadProgress] under [progressLock] so concurrent pollers/workers never clobber fields. */
+    private fun mutateProgress(
+        albumId: String,
+        transform: (DownloadProgress) -> DownloadProgress,
+    ): DownloadProgress {
+        if (albumId.isBlank()) return DownloadProgress()
+        synchronized(progressLock) {
+            val prev = progressMap[albumId] ?: DownloadProgress(albumId = albumId)
+            val next = transform(prev)
+            progressMap[albumId] = next
+            publishMap()
+            return next
+        }
     }
 
     private fun publishMap() {
@@ -233,7 +251,7 @@ class DownloadService : Service() {
                 totalChapters = episodes.size,
             ),
         )
-        updateAlbumNotification(albumId, title, 0, episodes.size, 0, 0)
+        updateAlbumNotification(albumId, title, 0, episodes.size, 0, 0, 0)
         updateSummaryNotification()
 
         val workerPool = Dispatchers.IO.limitedParallelism(
@@ -257,24 +275,28 @@ class DownloadService : Service() {
             while (isActive) {
                 val p = readProgress(progressFile)
                 if (p != null) {
-                    val prev = progressMap[albumId] ?: DownloadProgress(albumId = albumId, title = title)
-                    updateProgress(
-                        albumId,
+                    val cur = mutateProgress(albumId) { prev ->
+                        val totalImgs = maxOf(prev.totalImages, p.totalImages)
+                        val monoDownloaded = maxOf(prev.downloadedImages, p.downloadedImages)
+                            .let { if (totalImgs > 0) it.coerceAtMost(totalImgs) else it }
+                        val totalChaps = p.totalChapters.takeIf { it > 0 } ?: prev.totalChapters
+                        val monoChap = maxOf(prev.currentChapter, p.currentChapter)
+                            .let { if (totalChaps > 0) it.coerceAtMost(totalChaps) else it }
                         prev.copy(
-                            totalImages = p.totalImages.takeIf { it > 0 } ?: prev.totalImages,
-                            downloadedImages = p.downloadedImages,
-                            currentChapter = p.currentChapter,
-                            chapterTitle = p.chapterTitle,
-                            totalChapters = p.totalChapters.takeIf { it > 0 } ?: prev.totalChapters,
-                        ),
-                    )
-                    val cur = progressMap[albumId] ?: prev
+                            totalImages = totalImgs,
+                            downloadedImages = monoDownloaded,
+                            currentChapter = monoChap,
+                            chapterTitle = p.chapterTitle.ifBlank { prev.chapterTitle },
+                            totalChapters = totalChaps,
+                        )
+                    }
                     updateAlbumNotification(
                         albumId,
                         title,
                         cur.currentChapter.coerceAtLeast(1),
                         episodes.size,
                         cur.downloadedImages,
+                        cur.processedImages,
                         cur.totalImages,
                     )
                     updateSummaryNotification()
@@ -320,15 +342,15 @@ class DownloadService : Service() {
         if (totalImages == 0) {
             throw Exception("下载完成但未找到图片文件，请检查网络或登录状态")
         }
-        val prev = progressMap[albumId] ?: DownloadProgress(albumId = albumId, title = title)
-        updateProgress(
-            albumId,
+        mutateProgress(albumId) { prev ->
             prev.copy(
                 chapterTitle = "正在处理图片…",
                 totalImages = totalImages,
+                downloadedImages = totalImages,
+                processedImages = maxOf(prev.processedImages, processedCount.get()).coerceAtMost(totalImages),
                 currentChapter = episodes.size,
-            ),
-        )
+            )
+        }
         val leftover = collectPendingWork(descrambleMap, offlineDir, processedPaths)
         if (leftover.isNotEmpty()) {
             processBatch(albumId, leftover, imageFormat, imageQuality, workerPool, processedPaths, processedCount)
@@ -345,14 +367,13 @@ class DownloadService : Service() {
 
         // Phase 3: optional format export (CBZ / ZIP / PDF / EPUB) to public Downloads/JM/
         if (exportFormat != EXPORT_NONE) {
-            val cur = progressMap[albumId] ?: DownloadProgress(albumId = albumId, title = title)
-            updateProgress(
-                albumId,
+            mutateProgress(albumId) { cur ->
                 cur.copy(
                     chapterTitle = "正在导出 ${exportFormat.uppercase()}…",
-                    downloadedImages = totalProcessed,
-                ),
-            )
+                    downloadedImages = totalImages,
+                    processedImages = totalProcessed.coerceAtMost(totalImages),
+                )
+            }
             val chapterDirs = episodes.mapNotNull { ep ->
                 val d = File(offlineDir, ep.id)
                 if (d.isDirectory) ep to d else null
@@ -367,8 +388,9 @@ class DownloadService : Service() {
                 perChapter = exportPerChapter,
                 isCancelled = { !exportCtx.isActive },
                 onProgress = { exp ->
-                    val prevExp = progressMap[albumId] ?: DownloadProgress(albumId = albumId, title = title)
-                    updateProgress(albumId, prevExp.copy(chapterTitle = exp.message))
+                    mutateProgress(albumId) { prevExp ->
+                        prevExp.copy(chapterTitle = exp.message)
+                    }
                 },
             )
         }
@@ -394,8 +416,10 @@ class DownloadService : Service() {
                 isDownloading = false,
                 completed = true,
                 totalChapters = episodes.size,
+                currentChapter = episodes.size,
                 totalImages = totalImages,
-                downloadedImages = totalProcessed,
+                downloadedImages = totalImages,
+                processedImages = totalProcessed.coerceAtMost(totalImages),
             ),
         )
 
@@ -531,14 +555,20 @@ class DownloadService : Service() {
                                     targetFile.delete()
                                 }
                                 tmpFile.renameTo(targetFile)
-                                processedCount.incrementAndGet()
+                                val done = processedCount.incrementAndGet()
+                                mutateProgress(albumId) { prev ->
+                                    val capped = if (prev.totalImages > 0) {
+                                        maxOf(prev.processedImages, done).coerceAtMost(prev.totalImages)
+                                    } else {
+                                        maxOf(prev.processedImages, done)
+                                    }
+                                    prev.copy(processedImages = capped)
+                                }
                             } else {
                                 tmpFile.delete()
                                 processedPaths.remove(rawFile.absolutePath)
                             }
                         }
-                        val prev = progressMap[albumId] ?: DownloadProgress(albumId = albumId)
-                        updateProgress(albumId, prev.copy(downloadedImages = processedCount.get()))
                     }
                 }
             }
@@ -576,10 +606,16 @@ class DownloadService : Service() {
         chapter: Int,
         totalChapters: Int,
         downloaded: Int,
+        processed: Int,
         total: Int,
     ): Notification {
+        val pct = if (total > 0) {
+            ((downloaded.coerceIn(0, total) * 70 + processed.coerceIn(0, total) * 30) / total).coerceIn(0, 100)
+        } else {
+            0
+        }
         val progressText = when {
-            total > 0 && downloaded > 0 -> "$downloaded/$total 张图片"
+            total > 0 && downloaded > 0 -> "已下载 $downloaded/$total · 已处理 $processed 张 ($pct%)"
             totalChapters > 0 && chapter > 0 -> "第 $chapter/$totalChapters 章"
             else -> "准备中…"
         }
@@ -591,7 +627,7 @@ class DownloadService : Service() {
             .setOngoing(true)
             .setSilent(true)
             .apply {
-                if (total > 0) setProgress(total, downloaded, false)
+                if (total > 0) setProgress(100, pct, false)
                 else if (totalChapters > 0) setProgress(totalChapters, chapter, false)
                 else setProgress(0, 0, true)
             }
@@ -604,11 +640,12 @@ class DownloadService : Service() {
         chapter: Int,
         totalChapters: Int,
         downloaded: Int,
+        processed: Int,
         total: Int,
     ) {
         notificationManager.notify(
             notificationId(albumId),
-            buildAlbumNotification(title, chapter, totalChapters, downloaded, total),
+            buildAlbumNotification(title, chapter, totalChapters, downloaded, processed, total),
         )
     }
 

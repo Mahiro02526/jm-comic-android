@@ -1350,8 +1350,27 @@ def _album_chapter_entry(photo):
     }
 
 
+def _atomic_write_json(path, data):
+    """Write JSON atomically via temp file + os.replace so Kotlin pollers never read partial writes."""
+    if not path:
+        return
+    tmp_path = f"{path}.tmp"
+    try:
+        with open(tmp_path, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False)
+        os.replace(tmp_path, path)
+    except Exception:
+        try:
+            if os.path.exists(tmp_path):
+                os.remove(tmp_path)
+        except Exception:
+            pass
+
+
 def _merge_descramble_entry(path, key, entry):
     """Merge one chapter entry into the descramble sidecar (single-writer, under lock)."""
+    if not path:
+        return
     try:
         existing = {}
         try:
@@ -1360,8 +1379,30 @@ def _merge_descramble_entry(path, key, entry):
         except Exception:
             existing = {}
         existing[key] = entry
-        with open(path, "w", encoding="utf-8") as f:
-            json.dump(existing, f, ensure_ascii=False)
+        _atomic_write_json(path, existing)
+    except Exception:
+        pass
+
+
+def _append_ready_descramble_file(path, photo_id, title, filename, num):
+    """Append a single completed raw image to the descramble sidecar atomically."""
+    if not path or not photo_id or not filename:
+        return
+    try:
+        existing = {}
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                existing = json.load(f)
+        except Exception:
+            existing = {}
+        chap = existing.get(photo_id)
+        if not isinstance(chap, dict):
+            chap = {"title": title or "", "files": []}
+            existing[photo_id] = chap
+        files = chap.setdefault("files", [])
+        if not any(isinstance(x, dict) and x.get("filename") == filename for x in files):
+            files.append({"filename": filename, "num": int(num)})
+        _atomic_write_json(path, existing)
     except Exception:
         pass
 
@@ -1418,13 +1459,7 @@ def download_album_api(payload: dict) -> str:
     state_lock = threading.Lock()
 
     def write_progress():
-        if not progress_file:
-            return
-        try:
-            with open(progress_file, "w", encoding="utf-8") as f:
-                json.dump(state, f, ensure_ascii=False)
-        except Exception:
-            pass
+        _atomic_write_json(progress_file, state)
 
     try:
         import os
@@ -1523,11 +1558,7 @@ def download_album_api(payload: dict) -> str:
                         "files": files,
                     }
         if descramble_file:
-            try:
-                with open(descramble_file, "w", encoding="utf-8") as f:
-                    json.dump(descramble_map, f, ensure_ascii=False)
-            except Exception:
-                pass
+            _atomic_write_json(descramble_file, descramble_map)
 
         total_files = sum(len(entry["files"]) for entry in descramble_map.values())
         return json.dumps({
@@ -1588,13 +1619,7 @@ def download_chapters_api(payload: dict) -> str:
     state_lock = threading.Lock()
 
     def write_progress():
-        if not progress_file:
-            return
-        try:
-            with open(progress_file, "w", encoding="utf-8") as f:
-                json.dump(state, f, ensure_ascii=False)
-        except Exception:
-            pass
+        _atomic_write_json(progress_file, state)
 
     try:
         import time
@@ -1640,12 +1665,16 @@ def download_chapters_api(payload: dict) -> str:
 
         # Pre-fetch selected chapter metadata to compute accurate total image denominator
         selected_photos = []
+        counted_photo_ids = set()
         total_img_count = 0
         for pid in photo_ids:
             try:
                 p = _get_photo(pid)
                 selected_photos.append((pid, p))
-                total_img_count += len(getattr(p, "page_arr", []) or [])
+                page_count = len(getattr(p, "page_arr", []) or [])
+                if page_count > 0:
+                    counted_photo_ids.add(str(pid))
+                    total_img_count += page_count
             except Exception:
                 selected_photos.append((pid, None))
 
@@ -1653,28 +1682,49 @@ def download_chapters_api(payload: dict) -> str:
         state["total_chapters"] = len(photo_ids)
         write_progress()
 
+        scramble_lookup = {}   # (photo_id, filename) -> (title, num)
+        completed_img_keys = set()
+
         class _SelectedChaptersDownloader(JmDownloader):
             def create_client(self):
                 return _create_image_download_client()
 
             def before_photo(self, photo, **kwargs):
                 super().before_photo(photo)
+                pid_str = str(getattr(photo, "id", "") or "")
+                chap_title = str(getattr(photo, "name", "") or "")
+                entry = _album_chapter_entry(photo)
                 with state_lock:
-                    state["current_chapter"] += 1
-                    state["chapter_title"] = str(getattr(photo, "name", "") or "")
+                    if pid_str and pid_str not in counted_photo_ids:
+                        counted_photo_ids.add(pid_str)
+                        state["total_images"] += len(entry.get("files") or [])
+                    for f_item in entry.get("files") or []:
+                        fn = f_item.get("filename", "")
+                        if pid_str and fn:
+                            scramble_lookup[(pid_str, fn)] = (chap_title, int(f_item.get("num", 0)))
+                    state["current_chapter"] = min(
+                        state["current_chapter"] + 1,
+                        max(state["total_chapters"], 1),
+                    )
+                    state["chapter_title"] = chap_title
                     write_progress()
-                    if descramble_file:
-                        _merge_descramble_entry(
-                            descramble_file,
-                            str(getattr(photo, "id", "")),
-                            _album_chapter_entry(photo),
-                        )
 
             def after_image(self, image=None, img_save_path=None, **kwargs):
                 super().after_image(image, img_save_path)
+                norm_path = os.path.abspath(str(img_save_path)) if img_save_path else ""
+                img_key = norm_path or f"{getattr(image, 'aid', '')}/{getattr(image, 'filename', '')}"
                 with state_lock:
-                    state["downloaded_images"] += 1
-                    write_progress()
+                    if img_key not in completed_img_keys:
+                        completed_img_keys.add(img_key)
+                        state["downloaded_images"] += 1
+                        if state["downloaded_images"] > state["total_images"]:
+                            state["total_images"] = state["downloaded_images"]
+                        write_progress()
+                    if descramble_file and norm_path:
+                        fn = os.path.basename(norm_path)
+                        pid_dir = os.path.basename(os.path.dirname(norm_path))
+                        chap_title, num = scramble_lookup.get((pid_dir, fn), ("", 0))
+                        _append_ready_descramble_file(descramble_file, pid_dir, chap_title, fn, num)
 
         dler = _SelectedChaptersDownloader(option)
 
@@ -1720,11 +1770,7 @@ def download_chapters_api(payload: dict) -> str:
                 }
 
         if descramble_file:
-            try:
-                with open(descramble_file, "w", encoding="utf-8") as f:
-                    json.dump(descramble_map, f, ensure_ascii=False)
-            except Exception:
-                pass
+            _atomic_write_json(descramble_file, descramble_map)
 
         total_files = sum(len(entry["files"]) for entry in descramble_map.values())
         return json.dumps({
