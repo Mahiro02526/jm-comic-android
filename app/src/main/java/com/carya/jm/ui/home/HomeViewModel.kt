@@ -33,6 +33,14 @@ val SEARCH_SORT_OPTIONS = listOf(
     FilterOption("mp", "最多图片"),
 )
 
+/** Search scope options matching JM mobile API `main_tag` values. */
+val SEARCH_SCOPE_OPTIONS = listOf(
+    FilterOption("0", "站内综合"),
+    FilterOption("3", "精确标签"),
+    FilterOption("2", "作者"),
+    FilterOption("1", "作品"),
+)
+
 /** Time filter options for categories/rankings (`mv_t`, `mv_w`, `mv_m`) and search (`y`/`m`). */
 val TIME_FILTERS = listOf(
     FilterOption("a", "全部时间"),
@@ -84,6 +92,7 @@ data class HomeUiState(
     val subCategory: String = "",
     val orderBy: String = "mv",
     val activeKeyword: String = "",
+    val searchMainTag: Int = 0,
     val isSearchQuery: Boolean = false,
     val page: Int = 1,
     val hasMore: Boolean = true,
@@ -112,6 +121,7 @@ class HomeViewModel(
             time = initialQuery.time,
             orderBy = initialQuery.orderBy,
             activeKeyword = initialQuery.query,
+            searchMainTag = initialQuery.mainTag,
             isSearchQuery = initialQuery.kind == "search" && initialQuery.query.isNotBlank(),
             hasMore = initialLoad,
             hasSearched = initialQuery.kind == "search" && initialQuery.query.isNotBlank(),
@@ -201,13 +211,19 @@ class HomeViewModel(
                     val items = parseComicItems(result).distinctBy { it.id }
                     val rawCount = result.optInt("raw_count", items.size)
                     val isSingle = result.optBoolean("single", false)
+                    val isMultiTag = result.optBoolean("multi_tag", false)
+                    val totalMatched = result.optInt("total", items.size)
                     if (useCache && query.kind == "filter" && s.subCategory.isEmpty()) {
                         CacheManager.get().cacheHomeComics(items, s.time, s.category, s.orderBy)
                     }
                     _state.value = _state.value.copy(
                         items = items,
                         isLoading = false,
-                        hasMore = !isSingle && (items.isNotEmpty() || rawCount > 0),
+                        hasMore = !isSingle && if (isMultiTag) {
+                            items.size >= 24 || items.size < totalMatched
+                        } else {
+                            items.isNotEmpty() || rawCount > 0
+                        },
                     )
                 } else {
                     _state.value = _state.value.copy(
@@ -248,11 +264,16 @@ class HomeViewModel(
                     val rawCount = result.optInt("raw_count", parsed.size)
                     val newItems = parsed.filter { it.id !in existingIds }
                     val isSingle = result.optBoolean("single", false)
+                    val isMultiTag = result.optBoolean("multi_tag", false)
                     _state.value = _state.value.copy(
                         items = current.items + newItems,
                         page = nextPage,
                         isLoadingMore = false,
-                        hasMore = !isSingle && (newItems.isNotEmpty() || (rawCount > 0 && current.category != "0")),
+                        hasMore = !isSingle && if (isMultiTag) {
+                            newItems.size >= 24
+                        } else {
+                            newItems.isNotEmpty() || (rawCount > 0 && current.category != "0")
+                        },
                     )
                 } else {
                     _state.value = _state.value.copy(
@@ -323,9 +344,21 @@ class HomeViewModel(
             hasSearched = true,
             isSearchQuery = true,
             activeKeyword = trimmed,
+            searchMainTag = mainTag,
             orderBy = currentOrder,
         )
         loadComics()
+    }
+
+    /** 切换搜索范围（0=站内综合 / 3=精确标签 / 2=作者 / 1=作品），若已有搜索词则立即重新检索。 */
+    fun setSearchMainTag(mainTag: Int) {
+        val s = _state.value
+        if (s.searchMainTag == mainTag) return
+        query = query.copy(mainTag = mainTag)
+        _state.value = s.copy(searchMainTag = mainTag)
+        if (s.hasSearched && s.activeKeyword.isNotBlank()) {
+            loadComics()
+        }
     }
 
     /** 清除分类内搜索关键词，切回分类浏览（保留当前分类/排序/时间筛选）。 */

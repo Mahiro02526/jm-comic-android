@@ -797,18 +797,289 @@ def get_album_comments(payload: dict) -> str:
         })
 
 
-def search(payload: dict) -> str:
-    """Search for comics by keyword/tag/author with working sort, date (year/month), and primary-category filtering.
+_MULTI_SEARCH_CACHE = {}  # {cache_key: (expires_ts, fetched_depth, has_more_upstream, items_list)}
+_MULTI_SEARCH_LOCK = threading.Lock()
+_MULTI_SEARCH_PAGE_SIZE = 24
 
-    Payload keys:
-        query    (str, required) -- search keyword or JM id
-        page     (int, optional, default 1)
-        order_by (str, optional, default "mr") -- "mr", "mv", "tf", "mp", "old"
-        time     (str, optional, default "a")  -- "a"=all, "t"=today, "w"=week, "m"=month, "y"=this year
-        category (str, optional, default "0")  -- primary category slug ("0"/"all" = no filter)
-        main_tag (int, optional, default 0)    -- 0=站内, 1=作品, 2=作者, 3=标签, 4=演员
-        year     (int/str, optional)           -- explicit year filter (e.g. 2026)
-        month    (int/str, optional)           -- explicit month filter (1..12)
+
+def _is_cjk_tag_token(token: str) -> bool:
+    """Return True if token contains CJK characters (typical Chinese/Japanese manga tags)."""
+    return any("\u4e00" <= ch <= "\u9fff" or "\u3040" <= ch <= "\u30ff" for ch in token)
+
+
+def _parse_multi_tag_query(raw_query: str, main_tag: int):
+    """Parse search query into (include_tokens, exclude_tokens, use_multi_engine).
+
+    Supports:
+    - `纯爱 校园`, `纯爱+校园`, `+纯爱 +校园`, `纯爱, 全彩`, `纯爱、无修正`
+    - Exclusions with `-`: `纯爱 巨乳 -NTR`, `+全彩 -重口`
+    - Keeps JM album IDs (`123456`, `JM123456`) and normal ASCII title searches untouched.
+    """
+    q = (raw_query or "").strip()
+    if not q or re.fullmatch(r"(?:jm)?\d{4,10}", q, re.IGNORECASE):
+        return [q] if q else [], [], False
+
+    has_explicit_syntax = bool(
+        re.search(r"[+,\uFF0C\u3001;；]", q) or re.search(r"(?:^|\s)-[^\s-]+", q)
+    )
+    # Normalize commas/Chinese separators and spaced `+` into whitespace-separated tokens
+    normalized = re.sub(r"[,\uFF0C\u3001;；]+", " ", q)
+    # Split `A+B` into `A B`, while keeping leading `-tag` intact
+    raw_parts = []
+    for chunk in normalized.split():
+        if chunk.startswith("-") and len(chunk) > 1:
+            raw_parts.append(chunk)
+        elif "+" in chunk:
+            for sub in chunk.split("+"):
+                sub = sub.strip()
+                if sub:
+                    raw_parts.append(sub)
+        else:
+            raw_parts.append(chunk)
+
+    includes = []
+    excludes = []
+    seen_inc = set()
+    seen_exc = set()
+    for tok in raw_parts:
+        if tok.startswith("-") and len(tok) > 1:
+            clean = tok[1:].strip()
+            if clean and clean.lower() not in seen_exc:
+                seen_exc.add(clean.lower())
+                excludes.append(clean)
+        else:
+            clean = tok.lstrip("+").strip()
+            if clean and clean.lower() not in seen_inc:
+                seen_inc.add(clean.lower())
+                includes.append(clean)
+
+    if not includes:
+        return [q], [], False
+
+    # Use accurate multi-tag intersection/exclusion engine when:
+    # 1. Explicit exclusion (`-tag`) is present, OR
+    # 2. 2+ include tokens AND (explicit tag mode main_tag==3, explicit `+`/`,` syntax,
+    #    or space-separated short CJK/tag tokens like `纯爱 全彩` / `巨乳 3D`).
+    use_multi = bool(excludes) or (
+        len(includes) >= 2
+        and (
+            main_tag == 3
+            or has_explicit_syntax
+            or (
+                any(_is_cjk_tag_token(t) for t in includes)
+                and all(len(t) <= 10 for t in includes)
+            )
+        )
+    )
+    return includes, excludes, use_multi
+
+
+def _exec_single_search(c, query_str, page_num, main_tag_val, order_by, time_range, category, year, month):
+    """Execute one JM `/search` API call and return JmSearchPage."""
+    if hasattr(c, "req_api") and hasattr(c, "append_params_to_url"):
+        from jmcomic.jm_toolkit import JmPageTool
+        from jmcomic.jm_entity import JmSearchPage
+        params = {
+            "main_tag": main_tag_val,
+            "search_query": query_str,
+            "page": page_num,
+            "o": order_by,
+            "t": time_range,
+        }
+        if year is not None and str(year).strip():
+            params["y"] = str(year).strip()
+        if month is not None and str(month).strip():
+            params["m"] = str(month).strip()
+        url = c.append_params_to_url(getattr(c, "API_SEARCH", "/search"), params)
+        resp = c.req_api(url)
+        data = resp.model_data
+        if data.get("redirect_aid", None) is not None:
+            aid = data.redirect_aid
+            return JmSearchPage.wrap_single_album(c.get_album_detail(aid), page_num)
+        return JmPageTool.parse_api_to_search_page(data, page_num)
+    return c.search(
+        search_query=query_str,
+        page=page_num,
+        main_tag=main_tag_val,
+        order_by=order_by,
+        time=time_range,
+        category=category,
+        sub_category=None,
+    )
+
+
+def _search_multi_tag(
+    include_tokens,
+    exclude_tokens,
+    page,
+    order_by,
+    time_range,
+    category,
+    year,
+    month,
+    requested_main_tag,
+):
+    """Accurate multi-tag AND intersection + NOT exclusion search with parallel fetching & TTL caching."""
+    import time
+    from concurrent.futures import ThreadPoolExecutor
+
+    now = time.time()
+    cache_key = (
+        tuple(t.lower() for t in include_tokens),
+        tuple(t.lower() for t in exclude_tokens),
+        order_by,
+        time_range,
+        category,
+        str(year or ""),
+        str(month or ""),
+        int(requested_main_tag),
+    )
+
+    needed_count = page * _MULTI_SEARCH_PAGE_SIZE
+    with _MULTI_SEARCH_LOCK:
+        cached = _MULTI_SEARCH_CACHE.get(cache_key)
+        if cached and cached[0] > now:
+            _, cached_depth, has_more_up, cached_items = cached
+            if len(cached_items) >= needed_count or not has_more_up or cached_depth >= 6:
+                start = (page - 1) * _MULTI_SEARCH_PAGE_SIZE
+                slice_items = cached_items[start:start + _MULTI_SEARCH_PAGE_SIZE]
+                return {
+                    "ok": True,
+                    "items": slice_items,
+                    "raw_count": len(slice_items),
+                    "total": len(cached_items),
+                    "page": page,
+                    "single": False,
+                    "multi_tag": True,
+                }
+
+    # Fetch 3 upstream pages per tag on first pass (or 6 if paginating deeper)
+    target_depth = 3 if page <= 2 else 6
+    tag_main = 3 if requested_main_tag in (0, 3) else requested_main_tag
+
+    def fetch_token_pages(token: str, pages_to_fetch: int, primary_main_tag: int):
+        """Fetch pages 1..pages_to_fetch for a single tag; fallback to main_tag=0 if tag mode returns 0."""
+        ordered_map = {}  # aid -> (rank_index, info_dict)
+        has_more = False
+        rank = 0
+        active_mt = primary_main_tag
+
+        for pg in range(1, pages_to_fetch + 1):
+            try:
+                res = _call_api(
+                    lambda c, q=token, p=pg, mt=active_mt: _exec_single_search(
+                        c, q, p, mt, order_by, time_range, category, year, month
+                    )
+                )
+            except Exception:
+                break
+
+            entries = list(getattr(res, "content", []) or [])
+            # If page 1 in strict tag mode (main_tag=3) returned nothing, retry once in site mode (main_tag=0)
+            if pg == 1 and not entries and active_mt == 3:
+                active_mt = 0
+                try:
+                    res = _call_api(
+                        lambda c, q=token, p=1: _exec_single_search(
+                            c, q, p, 0, order_by, time_range, category, year, month
+                        )
+                    )
+                    entries = list(getattr(res, "content", []) or [])
+                except Exception:
+                    break
+
+            if not entries:
+                has_more = False
+                break
+
+            for aid, info in entries:
+                aid_str = str(aid)
+                if aid_str not in ordered_map:
+                    ordered_map[aid_str] = (rank, info)
+                    rank += 1
+            # JM returns ~80 items/page on mobile API; if fewer than 20, likely last page
+            has_more = len(entries) >= 20
+
+        return ordered_map, has_more
+
+    inc_maps = [None] * len(include_tokens)
+    inc_has_more = [False] * len(include_tokens)
+    exc_ids = set()
+
+    max_workers = min(6, len(include_tokens) + len(exclude_tokens))
+    with ThreadPoolExecutor(max_workers=max(1, max_workers)) as pool:
+        inc_futures = [
+            pool.submit(fetch_token_pages, tok, target_depth, tag_main)
+            for tok in include_tokens
+        ]
+        exc_futures = [
+            pool.submit(fetch_token_pages, tok, 2, 3)
+            for tok in exclude_tokens
+        ]
+        for idx, fut in enumerate(inc_futures):
+            try:
+                m, hm = fut.result()
+                inc_maps[idx] = m
+                inc_has_more[idx] = hm
+            except Exception:
+                inc_maps[idx] = {}
+        for fut in exc_futures:
+            try:
+                m, _ = fut.result()
+                exc_ids.update(m.keys())
+            except Exception:
+                pass
+
+    # Compute strict mathematical intersection across ALL include tags
+    non_empty_maps = [m for m in inc_maps if m is not None]
+    if not non_empty_maps:
+        intersected_items = []
+    else:
+        common_ids = set(non_empty_maps[0].keys())
+        for m in non_empty_maps[1:]:
+            common_ids &= set(m.keys())
+        common_ids -= exc_ids
+
+        # Also exclude items whose title explicitly contains an excluded keyword
+        exc_lower = [e.lower() for e in exclude_tokens]
+        scored = []
+        for aid_str in common_ids:
+            rank_sum = sum(m[aid_str][0] for m in non_empty_maps)
+            info = non_empty_maps[0][aid_str][1]
+            title_l = str(info.get("name", "") if isinstance(info, dict) else "").lower()
+            if exc_lower and any(ex in title_l for ex in exc_lower):
+                continue
+            if not _item_matches_category(info, category):
+                continue
+            scored.append((rank_sum, aid_str, info))
+
+        scored.sort(key=lambda x: x[0])
+        intersected_items = [_serialize_content_item(aid_str, info) for _, aid_str, info in scored]
+
+    has_more_up = all(inc_has_more) and target_depth < 6
+    with _MULTI_SEARCH_LOCK:
+        # Cap cache size to 16 entries
+        if len(_MULTI_SEARCH_CACHE) >= 16:
+            oldest_k = min(_MULTI_SEARCH_CACHE.items(), key=lambda kv: kv[1][0])[0]
+            _MULTI_SEARCH_CACHE.pop(oldest_k, None)
+        _MULTI_SEARCH_CACHE[cache_key] = (now + 180.0, target_depth, has_more_up, intersected_items)
+
+    start = (page - 1) * _MULTI_SEARCH_PAGE_SIZE
+    slice_items = intersected_items[start:start + _MULTI_SEARCH_PAGE_SIZE]
+    return {
+        "ok": True,
+        "items": slice_items,
+        "raw_count": len(slice_items),
+        "total": len(intersected_items),
+        "page": page,
+        "single": False,
+        "multi_tag": True,
+    }
+
+
+def search(payload: dict) -> str:
+    """Search for comics by keyword/tag/author with accurate multi-tag AND/NOT filtering,
+    sort, date (year/month), and primary-category filtering.
     """
     import datetime
 
@@ -835,40 +1106,29 @@ def search(payload: dict) -> str:
         if time_range in ("t", "w", "m"):
             month = now.month
 
-    try:
-        def _run_search(c):
-            if hasattr(c, "req_api") and hasattr(c, "append_params_to_url"):
-                from jmcomic.jm_toolkit import JmPageTool
-                from jmcomic.jm_entity import JmSearchPage
-                params = {
-                    "main_tag": main_tag,
-                    "search_query": query,
-                    "page": page,
-                    "o": order_by,
-                    "t": time_range,
-                }
-                if year is not None and str(year).strip():
-                    params["y"] = str(year).strip()
-                if month is not None and str(month).strip():
-                    params["m"] = str(month).strip()
-                url = c.append_params_to_url(getattr(c, "API_SEARCH", "/search"), params)
-                resp = c.req_api(url)
-                data = resp.model_data
-                if data.get("redirect_aid", None) is not None:
-                    aid = data.redirect_aid
-                    return JmSearchPage.wrap_single_album(c.get_album_detail(aid), page)
-                return JmPageTool.parse_api_to_search_page(data, page)
-            return c.search(
-                search_query=query,
-                page=page,
-                main_tag=main_tag,
-                order_by=order_by,
-                time=time_range,
-                category=category,
-                sub_category=None,
-            )
+    include_tokens, exclude_tokens, use_multi = _parse_multi_tag_query(query, main_tag)
 
-        result = _call_api(_run_search)
+    try:
+        if use_multi:
+            res_dict = _search_multi_tag(
+                include_tokens=include_tokens,
+                exclude_tokens=exclude_tokens,
+                page=page,
+                order_by=order_by,
+                time_range=time_range,
+                category=category,
+                year=year,
+                month=month,
+                requested_main_tag=main_tag,
+            )
+            return json.dumps(res_dict)
+
+        single_query = include_tokens[0] if len(include_tokens) == 1 else query
+        result = _call_api(
+            lambda c: _exec_single_search(
+                c, single_query, page, main_tag, order_by, time_range, category, year, month
+            )
+        )
         is_single = bool(getattr(result, "is_single_album", False))
 
         items = []
@@ -897,19 +1157,35 @@ def search(payload: dict) -> str:
 # Reader -- progressive image loading (no login required)
 # ---------------------------------------------------------------------------
 
-# Cache JmPhotoDetail objects so repeated calls for the same chapter
-# don't trigger redundant network requests.
+# Cache JmPhotoDetail objects and site-wide scramble_id so repeated chapter opens
+# avoid a second slow HTML round-trip (/chapter_view_template) on every chapter.
 _photo_cache = {}
+_cached_scramble_id = None
 
 
 def _get_photo(photo_id: str):
-    """Get (cached) JmPhotoDetail with scramble id fetched."""
+    """Get (cached) JmPhotoDetail, fetching scramble_id only once per session."""
+    global _cached_scramble_id
     if photo_id not in _photo_cache:
-        _photo_cache[photo_id] = _call_api(
+        need_scramble = _cached_scramble_id is None
+        photo = _call_api(
             lambda c: c.get_photo_detail(
-                photo_id, fetch_album=False, fetch_scramble_id=True
+                photo_id, fetch_album=False, fetch_scramble_id=need_scramble
             )
         )
+        if need_scramble:
+            try:
+                sid = int(getattr(photo, "scramble_id", 0) or 0)
+                if sid > 0:
+                    _cached_scramble_id = sid
+            except Exception:
+                pass
+        else:
+            try:
+                photo.scramble_id = _cached_scramble_id
+            except Exception:
+                pass
+        _photo_cache[photo_id] = photo
     return _photo_cache[photo_id]
 
 

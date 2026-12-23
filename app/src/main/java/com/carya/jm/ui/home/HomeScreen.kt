@@ -63,6 +63,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.carya.jm.data.settings.AppSettings
+import com.carya.jm.ui.category.POPULAR_TAG_COMBOS
 import com.carya.jm.ui.components.BackToTopButton
 import com.carya.jm.ui.components.ComicCard
 import com.carya.jm.ui.components.PreloadCovers
@@ -93,21 +94,24 @@ fun HomeScreen(
 
     var searchText by rememberSaveable { mutableStateOf(initialSearchQuery) }
 
-    // If navigated to SearchScreen from a clickable Tag or Author, trigger search immediately
+    // If navigated to SearchScreen from a clickable Tag or Author, trigger search immediately;
+    // only fetch Weekly Must-Watch on the search landing screen (avoid wasted API call on direct tag search)
     LaunchedEffect(searchMode, initialSearchQuery, initialSearchMainTag) {
         if (searchMode) {
-            viewModel.loadWeeklyMustWatch()
             if (initialSearchQuery.isNotBlank() && !state.hasSearched) {
                 searchText = initialSearchQuery
                 viewModel.searchByKeyword(initialSearchQuery, mainTag = initialSearchMainTag)
                 onSearchSubmit(initialSearchQuery.trim())
+            } else if (initialSearchQuery.isBlank() && !state.hasSearched) {
+                viewModel.loadWeeklyMustWatch()
             }
         }
     }
 
     val headerCount = remember(showFilters, searchMode, state.hasSearched, state.category, state.isSearchQuery) {
         when {
-            searchMode && state.hasSearched -> 4
+            searchMode && state.hasSearched -> 5
+            searchMode -> 2
             showFilters -> if (state.category != "0" && !state.isSearchQuery) 5 else 4
             else -> 1
         }
@@ -121,7 +125,7 @@ fun HomeScreen(
     )
 
     val doSearch = {
-        viewModel.searchByKeyword(searchText, mainTag = 0)
+        viewModel.searchByKeyword(searchText, mainTag = state.searchMainTag)
         if (searchText.isNotBlank()) {
             onSearchSubmit(searchText.trim())
         }
@@ -255,6 +259,30 @@ fun HomeScreen(
                                     )
                                 }
                             }
+                        }
+                    }
+                }
+            }
+
+            // Search scope selector (站内综合 / 精确标签 / 作者 / 作品)
+            if (searchMode) {
+                item(span = { GridItemSpan(maxLineSpan) }) {
+                    LazyRow(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        items(SEARCH_SCOPE_OPTIONS) { scopeOpt ->
+                            val scopeInt = scopeOpt.key.toIntOrNull() ?: 0
+                            FilterChip(
+                                selected = state.searchMainTag == scopeInt,
+                                onClick = { viewModel.setSearchMainTag(scopeInt) },
+                                label = { Text(scopeOpt.label) },
+                                shape = RoundedCornerShape(20.dp),
+                                colors = FilterChipDefaults.filterChipColors(
+                                    selectedContainerColor = MaterialTheme.colorScheme.secondary,
+                                    selectedLabelColor = MaterialTheme.colorScheme.onSecondary,
+                                ),
+                            )
                         }
                     }
                 }
@@ -538,6 +566,50 @@ fun HomeScreen(
                         }
                     }
 
+                    // 1.5 Curated Multi-Tag Combinations (精选多标签组合)
+                    item(span = { GridItemSpan(maxLineSpan) }) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(top = 6.dp, bottom = 6.dp),
+                        ) {
+                            Text(
+                                text = "精选多标签组合（精准交集 / 排除）",
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.Bold,
+                                color = MaterialTheme.colorScheme.onSurface,
+                            )
+                            Spacer(modifier = Modifier.height(8.dp))
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalArrangement = Arrangement.spacedBy(4.dp),
+                            ) {
+                                POPULAR_TAG_COMBOS.forEach { combo ->
+                                    FilterChip(
+                                        selected = false,
+                                        onClick = {
+                                            searchText = combo.query
+                                            viewModel.searchByKeyword(combo.query, mainTag = 3)
+                                            onSearchSubmit(combo.query)
+                                        },
+                                        label = {
+                                            Text(
+                                                text = combo.label,
+                                                style = MaterialTheme.typography.bodySmall,
+                                                maxLines = 1,
+                                            )
+                                        },
+                                        shape = RoundedCornerShape(16.dp),
+                                        colors = FilterChipDefaults.filterChipColors(
+                                            containerColor = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.65f),
+                                            labelColor = MaterialTheme.colorScheme.onSecondaryContainer,
+                                        ),
+                                    )
+                                }
+                            }
+                        }
+                    }
+
                     // 2. Must-Watch of the Week (每周必看)
                     item(span = { GridItemSpan(maxLineSpan) }) {
                         Row(
@@ -706,8 +778,9 @@ private fun SearchBarHeader(
                 .padding(end = 4.dp),
             placeholder = {
                 Text(
-                    text = "搜索漫画名称 / 作者 / 标签 / 车号",
-                    style = MaterialTheme.typography.bodyMedium,
+                    text = "多标签用空格或+分隔，-排除（如 纯爱 全彩 -NTR）",
+                    style = MaterialTheme.typography.bodySmall,
+                    maxLines = 1,
                 )
             },
             singleLine = true,

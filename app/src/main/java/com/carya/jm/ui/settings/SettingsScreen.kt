@@ -626,7 +626,7 @@ fun SettingsScreen(
             item {
                 SwitchSettingItem(
                     title = "启用 DNS-over-HTTPS (DoH)",
-                    subtitle = "分流与测速通过加密 HTTPS 查询 DNS，绕过本地 DNS 污染与劫持",
+                    subtitle = "通过加密 HTTPS 查询 DNS 防污染（亚太/国内建议选阿里 AliDNS 或腾讯 DNSPod 以就近分配低延迟 CDN）",
                     checked = dohEnabled,
                     onCheckedChange = { enabled ->
                         dohEnabled = enabled

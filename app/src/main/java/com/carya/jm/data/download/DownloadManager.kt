@@ -62,6 +62,7 @@ data class ChapterStorageInfo(
 class DownloadManager private constructor(private val context: Context) {
 
     private val metadataFile = File(context.filesDir, "downloaded_comics.json")
+    private val metadataBackupFile = File(context.filesDir, "downloaded_comics.json.bak")
     private val lock = Any()
 
     @Volatile
@@ -73,6 +74,7 @@ class DownloadManager private constructor(private val context: Context) {
     companion object {
         const val ARCHIVE_MANIFEST_NAME = "archive_pages.json"
         const val PDF_MANIFEST_NAME = "pdf_manifest.json"
+        private const val ALBUM_META_NAME = "comic_meta.json"
 
         @Volatile
         private var instance: DownloadManager? = null
@@ -345,17 +347,35 @@ class DownloadManager private constructor(private val context: Context) {
     }
 
     private fun readMetadataFromDisk(): List<DownloadedComic> {
-        if (!metadataFile.exists()) return emptyList()
+        val loaded = parseMetadataFile(metadataFile)
+            ?: parseMetadataFile(metadataBackupFile)
+            ?: emptyList()
+        val reconciled = reconcileWithDisk(loaded)
+        if (reconciled != loaded && reconciled.isNotEmpty()) {
+            try {
+                saveDownloadsLocked(reconciled)
+            } catch (_: Exception) {
+            }
+        }
+        return reconciled
+    }
+
+    private fun parseMetadataFile(file: File): List<DownloadedComic>? {
+        if (!file.isFile || file.length() <= 0L) return null
         return try {
-            val arr = JSONArray(metadataFile.readText())
-            (0 until arr.length()).map { i ->
-                val json = arr.getJSONObject(i)
+            val arr = JSONArray(file.readText())
+            (0 until arr.length()).mapNotNull { i ->
+                val json = arr.optJSONObject(i) ?: return@mapNotNull null
+                val aid = json.optString("albumId").trim()
+                if (aid.isEmpty()) return@mapNotNull null
                 val epArr = json.optJSONArray("episodes")
                 val episodes = if (epArr != null) {
-                    (0 until epArr.length()).map { j ->
-                        val ep = epArr.getJSONObject(j)
+                    (0 until epArr.length()).mapNotNull { j ->
+                        val ep = epArr.optJSONObject(j) ?: return@mapNotNull null
+                        val eid = ep.optString("id").trim()
+                        if (eid.isEmpty()) return@mapNotNull null
                         Episode(
-                            id = ep.optString("id"),
+                            id = eid,
                             index = ep.optString("index"),
                             title = ep.optString("title"),
                         )
@@ -363,7 +383,7 @@ class DownloadManager private constructor(private val context: Context) {
                 } else emptyList()
 
                 DownloadedComic(
-                    albumId = json.optString("albumId"),
+                    albumId = aid,
                     title = json.optString("title"),
                     author = json.optString("author"),
                     coverUrl = json.optString("coverUrl"),
@@ -373,7 +393,148 @@ class DownloadManager private constructor(private val context: Context) {
                 )
             }
         } catch (_: Exception) {
-            emptyList()
+            null
+        }
+    }
+
+    /**
+     * 升级防丢失磁盘自愈扫描：
+     * 扫描 `filesDir/offline_comics/` 下所有已下载章节目录；
+     * 即使 `downloaded_comics.json` 损坏或缺失，也能从每本目录内的 `comic_meta.json`
+     * 或实际章节目录自动恢复全部已下载漫画与章节，确保版本更新永不丢失离线漫画。
+     */
+    private fun reconcileWithDisk(existing: List<DownloadedComic>): List<DownloadedComic> {
+        val root = File(context.filesDir, "offline_comics")
+        if (!root.isDirectory) return existing
+
+        val byId = LinkedHashMap<String, DownloadedComic>()
+        existing.forEach { byId[it.albumId] = it }
+
+        val albumDirs = root.listFiles()?.filter { it.isDirectory && !it.name.startsWith(".") } ?: return existing
+        for (albumDir in albumDirs) {
+            val aid = albumDir.name
+            val chapterDirs = albumDir.listFiles()
+                ?.filter { it.isDirectory && it.name != "_archives" && chapterHasContent(it) }
+                ?.sortedWith(compareBy(NaturalOrderComparator) { it.name })
+                ?: emptyList()
+            if (chapterDirs.isEmpty()) continue
+
+            val sidecar = readAlbumSidecar(albumDir)
+            val prev = byId[aid]
+            if (prev == null) {
+                val recoveredEpisodes = if (sidecar != null && sidecar.episodes.isNotEmpty()) {
+                    val existingIds = chapterDirs.map { it.name }.toSet()
+                    val fromSidecar = sidecar.episodes.filter { it.id in existingIds }.toMutableList()
+                    val knownIds = fromSidecar.map { it.id }.toSet()
+                    chapterDirs.forEachIndexed { idx, dir ->
+                        if (dir.name !in knownIds) {
+                            fromSidecar.add(Episode(id = dir.name, index = (fromSidecar.size + idx + 1).toString(), title = "章节 ${dir.name}"))
+                        }
+                    }
+                    fromSidecar
+                } else {
+                    chapterDirs.mapIndexed { idx, dir ->
+                        Episode(id = dir.name, index = (idx + 1).toString(), title = "第 ${idx + 1} 章")
+                    }
+                }
+                val coverFile = albumDir.listFiles()?.firstOrNull {
+                    it.isFile && it.name.startsWith("cover.") && ImageDescrambler.isSupportedImageFile(it)
+                }
+                val totalImgs = countOfflineImages(aid)
+                byId[aid] = DownloadedComic(
+                    albumId = aid,
+                    title = sidecar?.title?.ifBlank { null } ?: "已下载漫画 ($aid)",
+                    author = sidecar?.author.orEmpty(),
+                    coverUrl = sidecar?.coverUrl?.ifBlank { null } ?: coverFile?.absolutePath.orEmpty(),
+                    episodes = recoveredEpisodes,
+                    downloadDate = sidecar?.downloadDate?.takeIf { it > 0L } ?: albumDir.lastModified(),
+                    totalImages = totalImgs,
+                )
+            } else {
+                // Ensure any on-disk chapter not yet recorded in episodes is recovered too
+                val knownEpIds = prev.episodes.map { it.id }.toSet()
+                val missingDirs = chapterDirs.filter { it.name !in knownEpIds }
+                if (missingDirs.isNotEmpty()) {
+                    val merged = prev.episodes.toMutableList()
+                    missingDirs.forEach { dir ->
+                        val fromSidecar = sidecar?.episodes?.find { it.id == dir.name }
+                        merged.add(
+                            fromSidecar ?: Episode(
+                                id = dir.name,
+                                index = (merged.size + 1).toString(),
+                                title = "章节 ${dir.name}",
+                            )
+                        )
+                    }
+                    byId[aid] = prev.copy(
+                        episodes = merged,
+                        totalImages = countOfflineImages(aid).takeIf { it > 0 } ?: prev.totalImages,
+                    )
+                }
+            }
+        }
+        return byId.values.toList()
+    }
+
+    private fun comicToJson(comic: DownloadedComic): JSONObject {
+        val epArr = JSONArray()
+        comic.episodes.forEach { ep ->
+            epArr.put(JSONObject().apply {
+                put("id", ep.id)
+                put("index", ep.index)
+                put("title", ep.title)
+            })
+        }
+        return JSONObject().apply {
+            put("albumId", comic.albumId)
+            put("title", comic.title)
+            put("author", comic.author)
+            put("coverUrl", comic.coverUrl)
+            put("episodes", epArr)
+            put("downloadDate", comic.downloadDate)
+            put("totalImages", comic.totalImages)
+        }
+    }
+
+    private fun readAlbumSidecar(albumDir: File): DownloadedComic? {
+        val f = File(albumDir, ALBUM_META_NAME)
+        if (!f.isFile) return null
+        return try {
+            val json = JSONObject(f.readText())
+            val epArr = json.optJSONArray("episodes")
+            val episodes = if (epArr != null) {
+                (0 until epArr.length()).mapNotNull { j ->
+                    val ep = epArr.optJSONObject(j) ?: return@mapNotNull null
+                    val eid = ep.optString("id").trim()
+                    if (eid.isEmpty()) return@mapNotNull null
+                    Episode(eid, ep.optString("index"), ep.optString("title"))
+                }
+            } else emptyList()
+            DownloadedComic(
+                albumId = json.optString("albumId", albumDir.name),
+                title = json.optString("title"),
+                author = json.optString("author"),
+                coverUrl = json.optString("coverUrl"),
+                episodes = episodes,
+                downloadDate = json.optLong("downloadDate"),
+                totalImages = json.optInt("totalImages"),
+            )
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun writeAlbumSidecarSafe(comic: DownloadedComic) {
+        try {
+            val dir = getOfflineDir(comic.albumId)
+            val tmp = File(dir, "$ALBUM_META_NAME.tmp")
+            val target = File(dir, ALBUM_META_NAME)
+            tmp.writeText(comicToJson(comic).toString())
+            if (!tmp.renameTo(target)) {
+                tmp.copyTo(target, overwrite = true)
+                tmp.delete()
+            }
+        } catch (_: Exception) {
         }
     }
 
@@ -381,27 +542,19 @@ class DownloadManager private constructor(private val context: Context) {
         cachedList = list
         val arr = JSONArray()
         list.forEach { comic ->
-            val epArr = JSONArray()
-            comic.episodes.forEach { ep ->
-                epArr.put(JSONObject().apply {
-                    put("id", ep.id)
-                    put("index", ep.index)
-                    put("title", ep.title)
-                })
-            }
-            arr.put(JSONObject().apply {
-                put("albumId", comic.albumId)
-                put("title", comic.title)
-                put("author", comic.author)
-                put("coverUrl", comic.coverUrl)
-                put("episodes", epArr)
-                put("downloadDate", comic.downloadDate)
-                put("totalImages", comic.totalImages)
-            })
+            arr.put(comicToJson(comic))
+            writeAlbumSidecarSafe(comic)
         }
+        val payload = arr.toString()
         val tmp = File(context.filesDir, "downloaded_comics.json.tmp")
-        tmp.writeText(arr.toString())
-        if (metadataFile.exists()) metadataFile.delete()
+        tmp.writeText(payload)
+        // Preserve rolling backup BEFORE touching the primary metadata file
+        if (metadataFile.isFile && metadataFile.length() > 0L) {
+            try {
+                metadataFile.copyTo(metadataBackupFile, overwrite = true)
+            } catch (_: Exception) {
+            }
+        }
         if (!tmp.renameTo(metadataFile)) {
             tmp.copyTo(metadataFile, overwrite = true)
             tmp.delete()

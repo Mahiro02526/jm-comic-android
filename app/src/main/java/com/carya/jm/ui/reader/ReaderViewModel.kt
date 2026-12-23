@@ -23,12 +23,14 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.io.File
@@ -36,14 +38,17 @@ import java.io.File
 /** Fallback aspect ratio (width / height) for typical manga pages. */
 private const val DEFAULT_ASPECT_RATIO = 2f / 3f
 
-/** Number of images to fetch/extract concurrently per batch. */
+/** Max concurrent in-flight network image fetches in the sliding reader window. */
+private const val READER_MAX_CONCURRENT_DOWNLOADS = 6
+
+/** Number of local archive/PDF pages to extract concurrently per batch. */
 private const val BATCH_SIZE = 4
 
 /** How far behind current position to backfill. */
 private const val PREFETCH_BEHIND = 2
 
-/** 解扰/裁切并发数：平衡解码速度与内存峰值。 */
-private const val DESCRAMBLE_WORKERS = 2
+/** 解扰/裁切并发数：3 线程流水线解码，配合快速 JPEG 缓存输出，消除翻页等待。 */
+private const val DESCRAMBLE_WORKERS = 3
 
 /** 接近章尾时，异步预加载下一章的前几张图片（由 6 降为 3，省流且够首屏秒开）。 */
 private const val PRELOAD_NEXT_CHAPTER_IMAGES = 3
@@ -102,6 +107,8 @@ class ReaderViewModel(
 
     private val stateLock = Any()
     private val preloadedChapters = mutableSetOf<String>()
+    private val inFlightPages = java.util.Collections.synchronizedSet(HashSet<Int>())
+    private var windowWakeup = Channel<Unit>(Channel.CONFLATED)
 
     private var defaultAspectRatio: Float = DEFAULT_ASPECT_RATIO
     private var currentVisibleIndex: Int = 0
@@ -233,6 +240,7 @@ class ReaderViewModel(
         downloadJob?.cancel()
         currentLocalSource = null
         pendingIndices = emptyList()
+        inFlightPages.clear()
 
         _state.value = _state.value.copy(
             isLoading = true,
@@ -774,29 +782,60 @@ class ReaderViewModel(
         }
     }
 
+    /**
+     * 持续流水线滑动窗口下载器（消除 4 页同步屏障队头阻塞）：
+     * 最多 6 张图并行通过 HTTP/2 多路复用拉取；任意 1 张下完立即补位窗口内下一张，
+     * 滚动进入新页时通过 conflated channel 即时唤醒，离开窗口范围自动停止。
+     */
     private fun startAsyncBatchDownloads(photoId: String) {
         lastJobAnchorIndex = currentVisibleIndex
+        windowWakeup = Channel(Channel.CONFLATED)
+        val wakeup = windowWakeup
         downloadJob = viewModelScope.launch {
-            while (pendingIndices.isNotEmpty()) {
-                if (_state.value.currentEpisodeId != photoId) return@launch
+            val semaphore = Semaphore(READER_MAX_CONCURRENT_DOWNLOADS)
+            coroutineScope {
+                while (true) {
+                    if (_state.value.currentEpisodeId != photoId) break
+                    val nextPage = pickNextWindowPage()
+                    if (nextPage == null) {
+                        if (inFlightPages.isEmpty()) break
+                        wakeup.receive()
+                        continue
+                    }
+                    lastJobAnchorIndex = currentVisibleIndex
+                    inFlightPages.add(nextPage)
+                    pendingIndices = pendingIndices.filter { it != nextPage }
 
-                val batch = buildWindowBatch(pendingIndices, BATCH_SIZE, restrictToWindow = true)
-                if (batch.isEmpty()) break
-                lastJobAnchorIndex = currentVisibleIndex
-
-                coroutineScope {
-                    batch.forEach { pageIndex ->
-                        launch(Dispatchers.IO) {
+                    semaphore.acquire()
+                    launch(Dispatchers.IO) {
+                        try {
                             coroutineContext.ensureActive()
-                            fetchAndDecodeSinglePage(photoId, pageIndex, forceRedownload = false)
+                            fetchAndDecodeSinglePage(photoId, nextPage, forceRedownload = false)
+                        } finally {
+                            inFlightPages.remove(nextPage)
+                            semaphore.release()
+                            wakeup.trySend(Unit)
                         }
                     }
                 }
-
-                val completedSet = batch.toSet()
-                pendingIndices = pendingIndices.filter { it !in completedSet }
             }
         }
+    }
+
+    /** Pick the highest-priority pending page strictly inside `[current - behind .. current + ahead]`. */
+    private fun pickNextWindowPage(): Int? {
+        if (pendingIndices.isEmpty()) return null
+        val (winStart, winEnd) = activeWindowBounds()
+        val current = currentVisibleIndex
+        val pendingSet = pendingIndices.toHashSet()
+
+        for (i in current..winEnd) {
+            if (i in pendingSet && i !in inFlightPages) return i
+        }
+        for (i in winStart until current) {
+            if (i in pendingSet && i !in inFlightPages) return i
+        }
+        return null
     }
 
     private suspend fun fetchAndDecodeSinglePage(
@@ -852,10 +891,18 @@ class ReaderViewModel(
             val decodedPath = File(decodedDir, filename).absolutePath
             val (finalPath, ratio) = withContext(descrambleDispatcher) {
                 coroutineContext.ensureActive()
+                // 在线阅读临时缓存使用快速 JPEG(88) 写出（比软件 WebP 编码快 5~7 倍，且仅用于临时 decoded 缓存）
+                val cacheTargetFmt = if (scrambleNum > 0 || AppSettings.readerCropMargins) {
+                    ImageDescrambler.TARGET_JPG
+                } else {
+                    ImageDescrambler.TARGET_ORIGINAL
+                }
                 val ok = ImageDescrambler.descramble(
                     rawPath = rawPath,
                     outputPath = decodedPath,
                     num = scrambleNum,
+                    targetFormat = cacheTargetFmt,
+                    quality = 88,
                     trimWhiteMargins = AppSettings.readerCropMargins,
                 )
                 val path = if (ok) decodedPath else rawPath
@@ -936,6 +983,7 @@ class ReaderViewModel(
         val loadingIndices = _state.value.images
             .filterIsInstance<ReaderImageState.Loading>()
             .map { it.index }
+            .filter { it !in inFlightPages }
         pendingIndices = loadingIndices
         if (loadingIndices.isEmpty()) return
 
@@ -947,15 +995,20 @@ class ReaderViewModel(
         val jumpedFar = lastJobAnchorIndex >= 0 &&
             kotlin.math.abs(currentVisibleIndex - lastJobAnchorIndex) > maxOf(4, windowAhead)
 
-        // 仅在窗口休眠或大幅拖动进度条跳转时重启任务，避免正常逐页翻阅时频繁取消在途下载
+        // 仅在窗口休眠或大幅拖动进度条跳转时重启任务；正在运行时直接唤醒流水线补位新进入窗口的页
         if (!isRunning || jumpedFar) {
-            if (jumpedFar) downloadJob?.cancel()
+            if (jumpedFar) {
+                downloadJob?.cancel()
+                inFlightPages.clear()
+            }
             val local = currentLocalSource
             if (local != null) {
                 startLocalLazyLoader(photoId, local)
             } else {
                 startAsyncBatchDownloads(photoId)
             }
+        } else {
+            windowWakeup.trySend(Unit)
         }
     }
 

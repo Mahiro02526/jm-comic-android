@@ -144,11 +144,17 @@ object NetworkManager {
 
     val IMAGE_CDN_CANDIDATES = listOf(
         "cdn-msp.jmapiproxy1.cc",
+        "cdn-msp.jmapiproxy2.cc",
         "cdn-msp.jmapiproxy3.cc",
-        "cdn-msp.jmapinodeudzn.net",
-        "cdn-msp.jmdanjonproxy.xyz",
+        "cdn-msp.jmapiproxy4.cc",
         "cdn-msp2.jmapiproxy1.cc",
+        "cdn-msp2.jmapiproxy2.cc",
         "cdn-msp2.jmapiproxy3.cc",
+        "cdn-msp3.jmapiproxy2.cc",
+        "cdn-msp.jmapinodeudzn.net",
+        "cdn-msp3.jmapinodeudzn.net",
+        "cdn-msp.jmdanjonproxy.xyz",
+        "cdn-msp.18comic.vip",
     )
 
     val API_DOMAIN_CANDIDATES = listOf(
@@ -159,6 +165,13 @@ object NetworkManager {
         "www.cdnutc.me",
         "www.cdnbtd.cc",
         "www.cdnutc.cc",
+        "www.cdnmhws.cc",
+        "www.cdnblackmyth.club",
+        "www.cdnuc.vip",
+        "www.jmapibranch2.cc",
+        "www.jmapinode1.cc",
+        "www.jmapinode2.cc",
+        "www.jmapinode3.cc",
     )
 
     private val BOOTSTRAP_MAP: Map<String, List<String>> = mapOf(
@@ -259,6 +272,25 @@ object NetworkManager {
         val newLoader = buildImageLoader(ctx, newImage)
         _imageLoader = newLoader
         Coil.setImageLoader(newLoader)
+    }
+
+    /**
+     * 预热当前选中的图片 CDN 与 API 主机的 HTTP/2 + TLS 长连接池，
+     * 让用户打开第一本漫画时直接复用热连接（省去 300~500ms 冷握手延迟）。
+     */
+    fun warmUpActiveConnections() {
+        val cdn = AppSettings.activeImageCdn()
+        if (!cdn.isNullOrBlank() && isValidPublicDomain(cdn)) {
+            try {
+                val req = Request.Builder()
+                    .url("https://$cdn/")
+                    .head()
+                    .header("User-Agent", "Mozilla/5.0 (Linux; Android 14)")
+                    .build()
+                imageClient.newCall(req).execute().use { /* keep connection warm in pool */ }
+            } catch (_: Exception) {
+            }
+        }
     }
 
     /**
@@ -567,10 +599,11 @@ object NetworkManager {
             null
         }
 
-        // Cold client per probe (no keep-alive pooling) so every measurement reflects real connect/TTFB latency
+        // Reuse a dedicated per-host pool across probes: 1st request warms TLS/HTTP2,
+        // subsequent requests measure real warm HTTP/2 TTFB (reflecting actual browsing latency)
         val probeClient = OkHttpClient.Builder()
             .protocols(protocols)
-            .connectionPool(ConnectionPool(0, 1, TimeUnit.MILLISECONDS))
+            .connectionPool(ConnectionPool(2, 15, TimeUnit.SECONDS))
             .connectTimeout(3500, TimeUnit.MILLISECONDS)
             .readTimeout(3500, TimeUnit.MILLISECONDS)
             .followRedirects(false)
@@ -590,27 +623,33 @@ object NetworkManager {
         val latencies = mutableListOf<Double>()
         var sawHttp2 = false
 
-        repeat(probes) {
+        // Warm-up handshake when taking >= 2 probes so cold TLS (3x RTT) doesn't distort warm HTTP/2 latency
+        val totalRounds = if (probes >= 2) probes + 1 else 1
+        repeat(totalRounds) { round ->
             val startNs = System.nanoTime()
             try {
                 val req = Request.Builder()
                     .url("https://$host/")
                     .head()
-                    .header("Connection", "close")
                     .header("User-Agent", "Mozilla/5.0 (Linux; Android 14)")
                     .build()
                 probeClient.newCall(req).execute().use { resp ->
                     val elapsedMs = (System.nanoTime() - startNs) / 1_000_000.0
-                    // Any HTTP response (including 200/301/302/403/404) proves TLS + HTTP server reachability
                     if (resp.code in 200..499) {
-                        latencies.add(elapsedMs)
                         if (resp.protocol == Protocol.HTTP_2) {
                             sawHttp2 = true
+                        }
+                        if (totalRounds == 1 || round > 0) {
+                            latencies.add(elapsedMs)
                         }
                     }
                 }
             } catch (_: Exception) {
             }
+        }
+        try {
+            probeClient.connectionPool.evictAll()
+        } catch (_: Exception) {
         }
 
         return if (latencies.isEmpty()) {

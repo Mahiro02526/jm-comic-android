@@ -97,6 +97,7 @@ import kotlinx.coroutines.withContext
 fun CategoryScreen(
     onCategoryClick: (label: String) -> Unit,
     onComicClick: (ComicItem) -> Unit = {},
+    onTagComboSearch: ((query: String) -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
     val vm: HomeViewModel = viewModel(
@@ -152,7 +153,7 @@ fun CategoryScreen(
     }
 
     val headerCount = remember(state.category, state.isSearchQuery) {
-        if (state.category != "0" && !state.isSearchQuery) 6 else 5
+        if (state.category != "0" && !state.isSearchQuery) 7 else 6
     }
     val coverUrls = remember(state.items) { state.items.map { it.coverUrl } }
     PreloadCovers(
@@ -352,6 +353,36 @@ fun CategoryScreen(
                 }
             }
 
+            // 3.5 Popular Multi-Tag Combinations (精选多标签组合 — 1-tap accurate AND/NOT search!)
+            item(span = { GridItemSpan(maxLineSpan) }, key = "cat_combo_row") {
+                LazyRow(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    items(POPULAR_TAG_COMBOS, key = { "combo_${it.label}" }) { combo ->
+                        FilterChip(
+                            selected = state.isSearchQuery && state.activeKeyword == combo.query,
+                            onClick = {
+                                if (onTagComboSearch != null) {
+                                    onTagComboSearch(combo.query)
+                                } else {
+                                    searchInput = combo.query
+                                    vm.searchByKeyword(combo.query, mainTag = 3)
+                                }
+                            },
+                            label = { Text(combo.label) },
+                            shape = RoundedCornerShape(20.dp),
+                            colors = FilterChipDefaults.filterChipColors(
+                                containerColor = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.55f),
+                                labelColor = MaterialTheme.colorScheme.onSecondaryContainer,
+                                selectedContainerColor = MaterialTheme.colorScheme.primary,
+                                selectedLabelColor = MaterialTheme.colorScheme.onPrimary,
+                            ),
+                        )
+                    }
+                }
+            }
+
             // 4. Sub-Category chips (子分类 — shown when a primary category is selected in browse mode)
             if (state.category != "0" && !state.isSearchQuery) {
                 item(span = { GridItemSpan(maxLineSpan) }, key = "cat_sub_row") {
@@ -523,56 +554,144 @@ fun CategoryScreen(
         )
     }
 
-    // All curated tags & ranking shortcuts sheet
+    // All curated tags, multi-tag combo builder & ranking shortcuts sheet
     if (showTagsSheet) {
         val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+        var multiSelectMode by remember { mutableStateOf(false) }
+        var pickedTags by remember { mutableStateOf<List<String>>(emptyList()) }
+
         ModalBottomSheet(
             onDismissRequest = { showTagsSheet = false },
             sheetState = sheetState,
         ) {
-            LazyColumn(
+            Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(520.dp)
                     .padding(
                         start = 20.dp,
                         end = 20.dp,
                         bottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding() + 16.dp,
                     ),
-                verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
-                item {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
                     Text(
-                        text = "全部标签与排行专题",
+                        text = if (multiSelectMode) "多标签精准组合" else "全部标签与排行专题",
                         style = MaterialTheme.typography.titleMedium,
                         fontWeight = FontWeight.Bold,
                     )
+                    FilterChip(
+                        selected = multiSelectMode,
+                        onClick = {
+                            multiSelectMode = !multiSelectMode
+                            if (!multiSelectMode) pickedTags = emptyList()
+                        },
+                        label = { Text(if (multiSelectMode) "退出多选" else "多标签组合") },
+                        shape = RoundedCornerShape(16.dp),
+                        colors = FilterChipDefaults.filterChipColors(
+                            selectedContainerColor = MaterialTheme.colorScheme.primary,
+                            selectedLabelColor = MaterialTheme.colorScheme.onPrimary,
+                        ),
+                    )
                 }
-                items(CATEGORY_GROUPS, key = { it.title }) { group ->
-                    Column(modifier = Modifier.fillMaxWidth()) {
-                        Text(
-                            text = group.title,
-                            style = MaterialTheme.typography.titleSmall,
-                            fontWeight = FontWeight.SemiBold,
-                            color = MaterialTheme.colorScheme.primary,
-                            modifier = Modifier.padding(bottom = 6.dp),
-                        )
-                        FlowRow(
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            verticalArrangement = Arrangement.spacedBy(6.dp),
-                        ) {
-                            group.entries.forEach { entry ->
-                                FilterChip(
-                                    selected = false,
-                                    onClick = {
-                                        showTagsSheet = false
-                                        onCategoryClick(entry.label)
-                                    },
-                                    label = { Text(entry.label) },
-                                    shape = RoundedCornerShape(16.dp),
-                                )
+
+                if (multiSelectMode) {
+                    Spacer(modifier = Modifier.height(6.dp))
+                    Text(
+                        text = if (pickedTags.isEmpty()) {
+                            "点击下方任意 2~4 个标签，自动执行精确交集搜索"
+                        } else {
+                            "已选：${pickedTags.joinToString(" + ")}"
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.primary,
+                    )
+                }
+
+                Spacer(modifier = Modifier.height(8.dp))
+
+                LazyColumn(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(if (multiSelectMode && pickedTags.isNotEmpty()) 430.dp else 490.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    items(CATEGORY_GROUPS, key = { it.title }) { group ->
+                        // In multi-select mode, show only single-tag search groups (skip rankings/pre-built combos)
+                        val visibleEntries = if (multiSelectMode) {
+                            group.entries.filter { it.kind == "search" && !it.query.contains("+") && !it.query.contains("-") }
+                        } else {
+                            group.entries
+                        }
+                        if (visibleEntries.isEmpty()) return@items
+
+                        Column(modifier = Modifier.fillMaxWidth()) {
+                            Text(
+                                text = group.title,
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.SemiBold,
+                                color = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.padding(bottom = 6.dp),
+                            )
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                visibleEntries.forEach { entry ->
+                                    val isPicked = multiSelectMode && entry.query in pickedTags
+                                    FilterChip(
+                                        selected = isPicked,
+                                        onClick = {
+                                            if (multiSelectMode) {
+                                                pickedTags = if (isPicked) {
+                                                    pickedTags - entry.query
+                                                } else if (pickedTags.size < 4) {
+                                                    pickedTags + entry.query
+                                                } else {
+                                                    pickedTags
+                                                }
+                                            } else {
+                                                showTagsSheet = false
+                                                if (entry.kind == "search" && (entry.query.contains("+") || entry.query.contains("-")) && onTagComboSearch != null) {
+                                                    onTagComboSearch(entry.query)
+                                                } else {
+                                                    onCategoryClick(entry.label)
+                                                }
+                                            }
+                                        },
+                                        label = { Text(entry.label) },
+                                        shape = RoundedCornerShape(16.dp),
+                                        colors = FilterChipDefaults.filterChipColors(
+                                            selectedContainerColor = MaterialTheme.colorScheme.primary,
+                                            selectedLabelColor = MaterialTheme.colorScheme.onPrimary,
+                                        ),
+                                    )
+                                }
                             }
                         }
+                    }
+                }
+
+                if (multiSelectMode && pickedTags.isNotEmpty()) {
+                    Spacer(modifier = Modifier.height(10.dp))
+                    Button(
+                        onClick = {
+                            val combined = pickedTags.joinToString(" + ")
+                            showTagsSheet = false
+                            if (onTagComboSearch != null) {
+                                onTagComboSearch(combined)
+                            } else {
+                                searchInput = combined
+                                vm.searchByKeyword(combined, mainTag = 3)
+                            }
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(12.dp),
+                    ) {
+                        Text("精准搜索 (${pickedTags.joinToString(" + ")})")
                     }
                 }
             }

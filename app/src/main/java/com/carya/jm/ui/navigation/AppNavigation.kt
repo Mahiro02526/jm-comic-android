@@ -76,7 +76,7 @@ object ReaderNav {
     var pendingEpisodes: List<Episode>? = null
 }
 
-/** 临时持有从详情页点击标签/作者跳转搜索页的参数。 */
+/** 临时持有从详情页点击标签/作者跳转搜索页的参数（已由路由参数接管，保留兼容）。 */
 object SearchNav {
     var pendingQuery: String = ""
     var pendingMainTag: Int = 0
@@ -86,7 +86,7 @@ private object Routes {
     const val MAIN = "main"
     const val DETAIL = "detail/{albumId}"
     const val LOGIN = "login"
-    const val SEARCH = "search"
+    const val SEARCH = "search?query={query}&mainTag={mainTag}"
     const val FAVORITES = "favorites"
     const val HISTORY = "history"
     const val DOWNLOAD = "download"
@@ -96,6 +96,8 @@ private object Routes {
     const val CATEGORY_DETAIL = "category/{label}"
     const val READER = "reader/{albumId}/{photoId}"
     fun detail(albumId: String) = "detail/$albumId"
+    fun search(query: String = "", mainTag: Int = 0) =
+        "search?query=${android.net.Uri.encode(query)}&mainTag=$mainTag"
     fun offlineDetail(albumId: String) = "offline_detail/" + android.net.Uri.encode(albumId)
     fun categoryDetail(label: String) =
         "category/" + android.net.Uri.encode(label)
@@ -122,6 +124,7 @@ private val bottomNavItems = listOf(
 fun AppNavigation() {
     val navController = rememberNavController()
     val authViewModel: AuthViewModel = viewModel()
+    var selectedMainTab by rememberSaveable { mutableIntStateOf(0) }
 
     NavHost(
         navController = navController,
@@ -142,6 +145,8 @@ fun AppNavigation() {
     ) {
         composable(Routes.MAIN) {
             MainScreen(
+                selectedTab = selectedMainTab,
+                onSelectTab = { selectedMainTab = it },
                 authViewModel = authViewModel,
                 onComicClick = { item ->
                     ComicDetailNav.pendingItem = item
@@ -151,9 +156,10 @@ fun AppNavigation() {
                     navController.navigate(Routes.LOGIN)
                 },
                 onSearchClick = {
-                    SearchNav.pendingQuery = ""
-                    SearchNav.pendingMainTag = 0
-                    navController.navigate(Routes.SEARCH)
+                    navController.navigate(Routes.search())
+                },
+                onTagComboSearch = { query ->
+                    navController.navigate(Routes.search(query, 3))
                 },
                 onCategoryClick = { label ->
                     navController.navigate(Routes.categoryDetail(label))
@@ -182,8 +188,10 @@ fun AppNavigation() {
             ),
         ) { backStackEntry ->
             val albumId = backStackEntry.arguments?.getString("albumId").orEmpty()
-            val comicItem = ComicDetailNav.pendingItem?.also {
-                ComicDetailNav.pendingItem = null
+            val comicItem = remember(backStackEntry.id) {
+                ComicDetailNav.pendingItem?.takeIf { it.id == albumId }?.also {
+                    ComicDetailNav.pendingItem = null
+                }
             }
             ComicDetailScreen(
                 albumId = albumId,
@@ -194,14 +202,10 @@ fun AppNavigation() {
                     navController.navigate(Routes.reader(albumId, photoId))
                 },
                 onTagClick = { tag ->
-                    SearchNav.pendingQuery = tag
-                    SearchNav.pendingMainTag = 3
-                    navController.navigate(Routes.SEARCH)
+                    navController.navigate(Routes.search(tag, 3))
                 },
                 onAuthorClick = { author ->
-                    SearchNav.pendingQuery = author
-                    SearchNav.pendingMainTag = 2
-                    navController.navigate(Routes.SEARCH)
+                    navController.navigate(Routes.search(author, 2))
                 },
             )
         }
@@ -220,8 +224,10 @@ fun AppNavigation() {
         ) { backStackEntry ->
             val albumId = backStackEntry.arguments?.getString("albumId").orEmpty()
             val photoId = backStackEntry.arguments?.getString("photoId").orEmpty()
-            val episodes = ReaderNav.pendingEpisodes?.also {
-                ReaderNav.pendingEpisodes = null
+            val episodes = remember(backStackEntry.id) {
+                ReaderNav.pendingEpisodes?.also {
+                    ReaderNav.pendingEpisodes = null
+                }
             }
             com.carya.jm.ui.reader.ReaderScreen(
                 albumId = albumId,
@@ -230,22 +236,46 @@ fun AppNavigation() {
                 onBack = { navController.popBackStack() },
             )
         }
-        composable(Routes.SEARCH) {
-            val initialQuery = remember {
-                SearchNav.pendingQuery.also { SearchNav.pendingQuery = "" }
-            }
-            val initialMainTag = remember {
-                SearchNav.pendingMainTag.also { SearchNav.pendingMainTag = 0 }
-            }
-            com.carya.jm.ui.search.SearchScreen(
-                onComicClick = { item ->
-                    ComicDetailNav.pendingItem = item
-                    navController.navigate(Routes.detail(item.id))
+        composable(
+            route = Routes.SEARCH,
+            arguments = listOf(
+                navArgument("query") {
+                    type = NavType.StringType
+                    defaultValue = ""
                 },
-                onBack = { navController.popBackStack() },
-                initialQuery = initialQuery,
-                initialMainTag = initialMainTag,
-            )
+                navArgument("mainTag") {
+                    type = NavType.IntType
+                    defaultValue = 0
+                },
+            ),
+        ) { backStackEntry ->
+            val initialQuery = backStackEntry.arguments?.getString("query").orEmpty()
+            val initialMainTag = backStackEntry.arguments?.getInt("mainTag") ?: 0
+            Scaffold(
+                bottomBar = {
+                    CompactBottomBar(
+                        selectedTab = -1,
+                        onSelect = { tab ->
+                            selectedMainTab = tab
+                            navController.popBackStack(Routes.MAIN, inclusive = false)
+                        },
+                    )
+                },
+            ) { innerPadding ->
+                com.carya.jm.ui.search.SearchScreen(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(innerPadding),
+                    backStackId = backStackEntry.id,
+                    onComicClick = { item ->
+                        ComicDetailNav.pendingItem = item
+                        navController.navigate(Routes.detail(item.id))
+                    },
+                    onBack = { navController.popBackStack() },
+                    initialQuery = initialQuery,
+                    initialMainTag = initialMainTag,
+                )
+            }
         }
         composable(Routes.FAVORITES) {
             com.carya.jm.ui.profile.FavoritesScreen(
@@ -314,9 +344,7 @@ fun AppNavigation() {
                 },
                 onBack = { navController.popBackStack() },
                 onSearchClick = {
-                    SearchNav.pendingQuery = ""
-                    SearchNav.pendingMainTag = 0
-                    navController.navigate(Routes.SEARCH)
+                    navController.navigate(Routes.search())
                 },
             )
         }
@@ -327,10 +355,13 @@ fun AppNavigation() {
 
 @Composable
 private fun MainScreen(
+    selectedTab: Int,
+    onSelectTab: (Int) -> Unit,
     authViewModel: AuthViewModel,
     onComicClick: (ComicItem) -> Unit,
     onLoginClick: () -> Unit,
     onSearchClick: () -> Unit,
+    onTagComboSearch: (String) -> Unit,
     onCategoryClick: (label: String) -> Unit,
     onMoreFavorites: () -> Unit,
     onHistoryClick: () -> Unit,
@@ -338,7 +369,6 @@ private fun MainScreen(
     onSettingsClick: () -> Unit,
     onAboutClick: () -> Unit,
 ) {
-    var selectedTab by rememberSaveable { mutableIntStateOf(0) }
     val authState by authViewModel.state.collectAsState()
     val profileViewModel: ProfileViewModel = viewModel()
 
@@ -352,7 +382,7 @@ private fun MainScreen(
         bottomBar = {
             CompactBottomBar(
                 selectedTab = selectedTab,
-                onSelect = { selectedTab = it },
+                onSelect = onSelectTab,
             )
         },
     ) { innerPadding ->
@@ -370,6 +400,7 @@ private fun MainScreen(
                 modifier = contentModifier,
                 onCategoryClick = onCategoryClick,
                 onComicClick = onComicClick,
+                onTagComboSearch = onTagComboSearch,
             )
             2 -> ProfileScreen(
                 modifier = contentModifier,

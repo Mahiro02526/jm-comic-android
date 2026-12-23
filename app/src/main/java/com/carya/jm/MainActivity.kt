@@ -65,10 +65,14 @@ class MainActivity : FragmentActivity() {
         NetworkManager.init(this)
         UpdateManager.init(this)
 
-        // 后台修剪阅读 LRU 缓存，并将网络/分流/DoH/HTTP2/代理配置同步到 Python
+        // 后台修剪阅读 LRU 缓存，自愈校验离线下载列表，同步网络配置到 Python，并预热图片 CDN 长连接池
         lifecycleScope.launch(Dispatchers.IO) {
+            DownloadManager.get().getDownloads()
             CacheManager.get().trimReadingCacheIfNeeded(AppSettings.cacheMaxSizeMb)
             NetworkManager.syncToPython()
+            if (!NetworkManager.isDataSaverActive(applicationContext)) {
+                NetworkManager.warmUpActiveConnections()
+            }
         }
 
         // 启动后智能轻量测速（6 小时 TTL 缓存 + 省流/手动/全局代理下跳过 + 仅当优选线路变化时才重建连接池）

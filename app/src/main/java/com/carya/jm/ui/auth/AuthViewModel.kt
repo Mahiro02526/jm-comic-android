@@ -143,9 +143,12 @@ class AuthViewModel(application: Application) : AndroidViewModel(application) {
                         )
                         return@launch
                     }
-                    authStore.clear()
+                    // Only wipe saved encrypted cookies when server explicitly confirms expiration
+                    if (result.optBoolean("expired", false)) {
+                        authStore.clear()
+                    }
                 } catch (_: Exception) {
-                    authStore.clear()
+                    // Keep saved encrypted session on transient network/startup errors
                 }
             }
         }

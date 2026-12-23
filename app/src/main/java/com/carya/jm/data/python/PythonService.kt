@@ -408,6 +408,13 @@ class PythonService {
             "www.cdnutc.me",
             "www.cdnbtd.cc",
             "www.cdnutc.cc",
+            "www.cdnmhws.cc",
+            "www.cdnblackmyth.club",
+            "www.cdnuc.vip",
+            "www.jmapibranch2.cc",
+            "www.jmapinode1.cc",
+            "www.jmapinode2.cc",
+            "www.jmapinode3.cc",
         )
 
         fun initialize(platform: AndroidPlatform) {

@@ -18,11 +18,17 @@ data class ReadingProgress(
     val updatedAt: Long,
 )
 
-class CacheManager private constructor(private val cacheDir: File) {
+class CacheManager private constructor(
+    private val cacheDir: File,
+    private val persistentDir: File,
+) {
 
     private val albumsDir = File(cacheDir, "albums").apply { mkdirs() }
     private val photosDir = File(cacheDir, "photos").apply { mkdirs() }
-    private val progressFile = File(cacheDir, "reading_progress.json")
+    // Persist user history, reading progress & favorites in filesDir (never wiped on app update or OS cache clear)
+    private val progressFile = File(persistentDir, "reading_progress.json")
+    private val historyFile = File(persistentDir, "history.json")
+    private val favoritesFile = File(persistentDir, "favorites.json")
     private val progressLock = Any()
 
     companion object {
@@ -33,9 +39,20 @@ class CacheManager private constructor(private val cacheDir: File) {
             if (instance == null) {
                 synchronized(this) {
                     if (instance == null) {
-                        val dir = File(context.cacheDir, "jm_cache")
-                        if (!dir.exists()) dir.mkdirs()
-                        instance = CacheManager(dir)
+                        val cDir = File(context.cacheDir, "jm_cache").apply { mkdirs() }
+                        val pDir = File(context.filesDir, "jm_user_data").apply { mkdirs() }
+                        // One-time transparent migration from legacy cacheDir -> persistent filesDir
+                        listOf("reading_progress.json", "history.json", "favorites.json").forEach { name ->
+                            val oldFile = File(cDir, name)
+                            val newFile = File(pDir, name)
+                            if (oldFile.isFile && oldFile.length() > 0L && (!newFile.isFile || newFile.length() == 0L)) {
+                                try {
+                                    oldFile.copyTo(newFile, overwrite = true)
+                                } catch (_: Exception) {
+                                }
+                            }
+                        }
+                        instance = CacheManager(cDir, pDir)
                     }
                 }
             }
@@ -236,10 +253,9 @@ class CacheManager private constructor(private val cacheDir: File) {
 
     /** 获取全部历史记录，按阅读时间倒序（最新在前）。 */
     fun getHistory(): List<JSONObject> {
-        val file = File(cacheDir, "history.json")
-        if (!file.exists()) return emptyList()
+        if (!historyFile.exists()) return emptyList()
         return try {
-            val json = JSONObject(file.readText())
+            val json = JSONObject(historyFile.readText())
             val arr = json.optJSONArray("items") ?: return emptyList()
             (0 until arr.length()).map { arr.getJSONObject(it) }
         } catch (_: Exception) {
@@ -257,19 +273,24 @@ class CacheManager private constructor(private val cacheDir: File) {
 
     /** 清空全部观看历史。 */
     fun clearHistory() {
-        val file = File(cacheDir, "history.json")
-        if (file.exists()) file.delete()
+        if (historyFile.exists()) historyFile.delete()
         _historyVersion.value += 1
     }
 
     private fun writeHistoryList(items: List<JSONObject>) {
-        val file = File(cacheDir, "history.json")
         val arr = JSONArray()
         items.forEach { arr.put(it) }
-        JSONObject().apply {
-            put("items", arr)
-            put("cached_at", System.currentTimeMillis())
-        }.toString().let { file.writeText(it) }
+        val tmp = File(persistentDir, "history.json.tmp")
+        tmp.writeText(
+            JSONObject().apply {
+                put("items", arr)
+                put("cached_at", System.currentTimeMillis())
+            }.toString()
+        )
+        if (!tmp.renameTo(historyFile)) {
+            tmp.copyTo(historyFile, overwrite = true)
+            tmp.delete()
+        }
     }
 
     // ---- Favorites ----
@@ -278,20 +299,25 @@ class CacheManager private constructor(private val cacheDir: File) {
     val favoritesVersion: kotlinx.coroutines.flow.StateFlow<Int> = _favoritesVersion
 
     fun cacheFavorites(items: List<ComicItem>) {
-        val file = File(cacheDir, "favorites.json")
         val arr = JSONArray()
         items.forEach { it.toJson().let(arr::put) }
-        JSONObject().apply {
-            put("items", arr)
-            put("cached_at", System.currentTimeMillis())
-        }.toString().let { file.writeText(it) }
+        val tmp = File(persistentDir, "favorites.json.tmp")
+        tmp.writeText(
+            JSONObject().apply {
+                put("items", arr)
+                put("cached_at", System.currentTimeMillis())
+            }.toString()
+        )
+        if (!tmp.renameTo(favoritesFile)) {
+            tmp.copyTo(favoritesFile, overwrite = true)
+            tmp.delete()
+        }
         _favoritesVersion.value += 1
     }
 
     fun getCachedFavorites(): List<ComicItem>? {
-        val file = File(cacheDir, "favorites.json")
-        if (!file.exists()) return null
-        return readItemList(file)
+        if (!favoritesFile.exists()) return null
+        return readItemList(favoritesFile)
     }
 
     // ---- Album detail ----
@@ -498,9 +524,8 @@ class CacheManager private constructor(private val cacheDir: File) {
 
     fun importReadingProgressJson(root: JSONObject) {
         synchronized(progressLock) {
-            val tmp = File(cacheDir, "reading_progress.json.tmp")
+            val tmp = File(persistentDir, "reading_progress.json.tmp")
             tmp.writeText(root.toString())
-            if (progressFile.exists()) progressFile.delete()
             if (!tmp.renameTo(progressFile)) {
                 tmp.copyTo(progressFile, overwrite = true)
                 tmp.delete()
@@ -517,8 +542,7 @@ class CacheManager private constructor(private val cacheDir: File) {
 
     fun importHistoryJson(arr: JSONArray) {
         val items = (0 until arr.length()).mapNotNull { arr.optJSONObject(it) }
-        val tmp = File(cacheDir, "history.json.tmp")
-        val target = File(cacheDir, "history.json")
+        val tmp = File(persistentDir, "history.json.tmp")
         val outArr = JSONArray()
         items.take(maxHistorySize).forEach { outArr.put(it) }
         tmp.writeText(
@@ -527,9 +551,8 @@ class CacheManager private constructor(private val cacheDir: File) {
                 put("cached_at", System.currentTimeMillis())
             }.toString()
         )
-        if (target.exists()) target.delete()
-        if (!tmp.renameTo(target)) {
-            tmp.copyTo(target, overwrite = true)
+        if (!tmp.renameTo(historyFile)) {
+            tmp.copyTo(historyFile, overwrite = true)
             tmp.delete()
         }
         _historyVersion.value += 1

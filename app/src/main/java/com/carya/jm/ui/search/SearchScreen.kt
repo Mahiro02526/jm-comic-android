@@ -17,16 +17,17 @@ fun SearchScreen(
     onComicClick: (com.carya.jm.data.model.ComicItem) -> Unit,
     onBack: () -> Unit,
     modifier: Modifier = Modifier,
+    backStackId: String = "",
     initialQuery: String = "",
     initialMainTag: Int = 0,
 ) {
-    val vmKey = remember(initialQuery, initialMainTag) {
-        if (initialQuery.isNotBlank()) "search_${initialMainTag}_$initialQuery" else "keyword_search"
+    val vmKey = remember(backStackId, initialQuery, initialMainTag) {
+        "search_${backStackId}_${initialMainTag}_$initialQuery"
     }
     val vm: HomeViewModel = viewModel(
         key = vmKey,
         factory = HomeViewModel.factory(
-            query = ComicQuery(kind = "search", orderBy = "mr"),
+            query = ComicQuery(kind = "search", orderBy = "mr", mainTag = initialMainTag),
             initialLoad = false,
         ),
     )
