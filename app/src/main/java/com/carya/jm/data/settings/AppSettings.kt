@@ -24,6 +24,8 @@ object AppSettings {
     private const val KEY_IGNORED_UPDATE_VERSION = "ignored_update_version"
     private const val KEY_SEARCH_HISTORY = "search_history"
     private const val SEARCH_HISTORY_MAX = 20
+    private const val KEY_LAST_HOME_PAGE = "last_home_page"
+    private const val KEY_LAST_CATEGORY_PAGE = "last_category_page"
 
     // 外观与阅读器
     private const val KEY_THEME_MODE = "theme_mode"
@@ -338,6 +340,20 @@ object AppSettings {
         get() = prefs().getInt(KEY_READER_PREFETCH_PAGES, 6).coerceIn(2, 12)
         set(value) {
             prefs().edit().putInt(KEY_READER_PREFETCH_PAGES, value.coerceIn(2, 12)).apply()
+        }
+
+    /** 首页最近浏览页码（供「快速跳转」弹窗一键回到上次看到的位置） */
+    var lastHomePage: Int
+        get() = prefs().getInt(KEY_LAST_HOME_PAGE, 1).coerceAtLeast(1)
+        set(value) {
+            prefs().edit().putInt(KEY_LAST_HOME_PAGE, value.coerceAtLeast(1)).apply()
+        }
+
+    /** 分类页最近浏览页码（供「快速跳转」弹窗一键回到上次看到的位置） */
+    var lastCategoryPage: Int
+        get() = prefs().getInt(KEY_LAST_CATEGORY_PAGE, 1).coerceAtLeast(1)
+        set(value) {
+            prefs().edit().putInt(KEY_LAST_CATEGORY_PAGE, value.coerceAtLeast(1)).apply()
         }
 
     /** 当前生效的 API 域名（优先手动/自定义/优选） */

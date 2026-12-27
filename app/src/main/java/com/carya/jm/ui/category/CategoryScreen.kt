@@ -1,7 +1,10 @@
 package com.carya.jm.ui.category
 
+import android.widget.Toast
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -34,6 +37,7 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Casino
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.ContentPaste
 import androidx.compose.material.icons.filled.Label
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
@@ -64,8 +68,14 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.viewmodel.compose.viewModel
@@ -76,6 +86,9 @@ import com.carya.jm.data.settings.AppSettings
 import com.carya.jm.ui.components.BackToTopButton
 import com.carya.jm.ui.components.ComicCard
 import com.carya.jm.ui.components.ComicRowItem
+import com.carya.jm.ui.components.LoadPreviousPageBanner
+import com.carya.jm.ui.components.PageJumpDialog
+import com.carya.jm.ui.components.PageJumpPill
 import com.carya.jm.ui.components.PreloadCovers
 import com.carya.jm.ui.home.CATEGORY_FILTERS
 import com.carya.jm.ui.home.ComicQuery
@@ -92,7 +105,7 @@ import kotlinx.coroutines.withContext
  * 完整支持分类内实时搜索、排序（人气排行/最新/最多喜欢/最多图片）、
  * 日期筛选（全部/今日/本周/本月）、主分类/子分类切换、全部标签专题入口以及随机推荐。
  */
-@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class, ExperimentalFoundationApi::class)
 @Composable
 fun CategoryScreen(
     onCategoryClick: (label: String) -> Unit,
@@ -112,13 +125,24 @@ fun CategoryScreen(
     val gridColumns by AppSettings.gridColumnsFlow.collectAsState()
     val gridState = rememberLazyGridState()
     val scope = rememberCoroutineScope()
+    val context = LocalContext.current
+    val clipboard = LocalClipboardManager.current
 
-    var searchInput by rememberSaveable { mutableStateOf("") }
+    var searchFieldValue by rememberSaveable(stateSaver = TextFieldValue.Saver) {
+        mutableStateOf(TextFieldValue(""))
+    }
     var showTagsSheet by remember { mutableStateOf(false) }
     var showRandomSheet by remember { mutableStateOf(false) }
+    var showPageJumpDialog by remember { mutableStateOf(false) }
     var randomItems by remember { mutableStateOf<List<ComicItem>>(emptyList()) }
     var randomLoading by remember { mutableStateOf(false) }
     var randomError by remember { mutableStateOf<String?>(null) }
+
+    LaunchedEffect(state.page) {
+        if (state.page > 1) {
+            AppSettings.lastCategoryPage = state.page
+        }
+    }
 
     fun fetchRandom() {
         if (randomLoading) return
@@ -143,7 +167,7 @@ fun CategoryScreen(
     }
 
     val doInlineSearch = {
-        val kw = searchInput.trim()
+        val kw = searchFieldValue.text.trim()
         if (kw.isNotEmpty()) {
             AppSettings.addSearchHistory(kw)
             vm.searchByKeyword(kw, mainTag = 0)
@@ -152,8 +176,9 @@ fun CategoryScreen(
         }
     }
 
-    val headerCount = remember(state.category, state.isSearchQuery) {
-        if (state.category != "0" && !state.isSearchQuery) 7 else 6
+    val headerCount = remember(state.category, state.isSearchQuery, state.startPage) {
+        val prevBanner = if (state.startPage > 1) 1 else 0
+        (if (state.category != "0" && !state.isSearchQuery) 5 else 4) + prevBanner
     }
     val coverUrls = remember(state.items) { state.items.map { it.coverUrl } }
     PreloadCovers(
@@ -182,155 +207,180 @@ fun CategoryScreen(
         derivedStateOf { gridState.firstVisibleItemIndex > 2 }
     }
 
-    Box(
+    Column(
         modifier = modifier
             .fillMaxSize()
             .background(MaterialTheme.colorScheme.background),
     ) {
-        LazyVerticalGrid(
-            columns = GridCells.Fixed(gridColumns),
-            state = gridState,
-            modifier = Modifier.fillMaxSize(),
-            contentPadding = PaddingValues(
-                horizontal = if (gridColumns >= 3) 14.dp else 18.dp,
-                vertical = 8.dp,
-            ),
-            horizontalArrangement = Arrangement.spacedBy(if (gridColumns >= 3) 8.dp else 12.dp),
-            verticalArrangement = Arrangement.spacedBy(if (gridColumns >= 3) 12.dp else 14.dp),
+        val horizontalPad = if (gridColumns >= 3) 14.dp else 18.dp
+        // 1. Header + Inline Search Bar pinned OUTSIDE LazyVerticalGrid so text selection/copy/paste works natively
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .statusBarsPadding()
+                .padding(horizontal = horizontalPad, vertical = 6.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            // 1. Header with All-Tags sheet, Random Dice, and Refresh
-            item(span = { GridItemSpan(maxLineSpan) }, key = "cat_header") {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = "分类",
+                    style = MaterialTheme.typography.headlineSmall,
+                    fontWeight = FontWeight.Bold,
+                    color = MaterialTheme.colorScheme.onBackground,
+                )
                 Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .statusBarsPadding()
-                        .padding(top = 8.dp, bottom = 4.dp),
-                    horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
-                    Text(
-                        text = "分类",
-                        style = MaterialTheme.typography.headlineSmall,
-                        fontWeight = FontWeight.Bold,
-                        color = MaterialTheme.colorScheme.onBackground,
-                    )
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    Surface(
+                        onClick = { showTagsSheet = true },
+                        shape = RoundedCornerShape(18.dp),
+                        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                        border = BorderStroke(0.5.dp, MaterialTheme.colorScheme.outlineVariant),
                     ) {
-                        Surface(
-                            onClick = { showTagsSheet = true },
-                            shape = RoundedCornerShape(18.dp),
-                            color = MaterialTheme.colorScheme.surfaceContainerHigh,
-                            border = BorderStroke(0.5.dp, MaterialTheme.colorScheme.outlineVariant),
-                        ) {
-                            Row(
-                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Filled.Label,
-                                    contentDescription = "全部标签",
-                                    tint = MaterialTheme.colorScheme.primary,
-                                    modifier = Modifier.size(16.dp),
-                                )
-                                Spacer(modifier = Modifier.width(4.dp))
-                                Text(
-                                    text = "全部标签",
-                                    style = MaterialTheme.typography.labelMedium,
-                                    fontWeight = FontWeight.SemiBold,
-                                )
-                            }
-                        }
-                        Surface(
-                            onClick = {
-                                showRandomSheet = true
-                                if (randomItems.isEmpty()) fetchRandom()
-                            },
-                            shape = RoundedCornerShape(18.dp),
-                            color = MaterialTheme.colorScheme.surfaceContainerHigh,
-                            border = BorderStroke(0.5.dp, MaterialTheme.colorScheme.outlineVariant),
-                        ) {
-                            Row(
-                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Filled.Casino,
-                                    contentDescription = "随机推荐",
-                                    tint = MaterialTheme.colorScheme.primary,
-                                    modifier = Modifier.size(16.dp),
-                                )
-                                Spacer(modifier = Modifier.width(4.dp))
-                                Text(
-                                    text = "随机",
-                                    style = MaterialTheme.typography.labelMedium,
-                                    fontWeight = FontWeight.SemiBold,
-                                )
-                            }
-                        }
-                        IconButton(
-                            onClick = { vm.refresh() },
-                            enabled = !state.isLoading,
-                            modifier = Modifier.size(34.dp),
+                        Row(
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
                         ) {
                             Icon(
-                                imageVector = Icons.Default.Refresh,
-                                contentDescription = "刷新",
-                                tint = MaterialTheme.colorScheme.onBackground,
-                                modifier = Modifier.size(20.dp),
+                                imageVector = Icons.Filled.Label,
+                                contentDescription = "全部标签",
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(16.dp),
+                            )
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text(
+                                text = "全部标签",
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.SemiBold,
                             )
                         }
+                    }
+                    Surface(
+                        onClick = {
+                            showRandomSheet = true
+                            if (randomItems.isEmpty()) fetchRandom()
+                        },
+                        shape = RoundedCornerShape(18.dp),
+                        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                        border = BorderStroke(0.5.dp, MaterialTheme.colorScheme.outlineVariant),
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.Casino,
+                                contentDescription = "随机推荐",
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(16.dp),
+                            )
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text(
+                                text = "随机",
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                        }
+                    }
+                    IconButton(
+                        onClick = { vm.refresh() },
+                        enabled = !state.isLoading,
+                        modifier = Modifier.size(34.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Refresh,
+                            contentDescription = "刷新",
+                            tint = MaterialTheme.colorScheme.onBackground,
+                            modifier = Modifier.size(20.dp),
+                        )
                     }
                 }
             }
 
-            // 2. Inline Search Bar (works seamlessly with category, sorting & date filters!)
-            item(span = { GridItemSpan(maxLineSpan) }, key = "cat_search_bar") {
-                OutlinedTextField(
-                    value = searchInput,
-                    onValueChange = { searchInput = it },
-                    modifier = Modifier.fillMaxWidth(),
-                    placeholder = {
-                        Text(
-                            text = "在分类中搜索关键词 / 作者 / 标签 / 车号…",
-                            style = MaterialTheme.typography.bodyMedium,
-                        )
-                    },
-                    singleLine = true,
-                    shape = RoundedCornerShape(24.dp),
-                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
-                    keyboardActions = KeyboardActions(onSearch = { doInlineSearch() }),
-                    trailingIcon = {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            if (searchInput.isNotEmpty() || state.isSearchQuery) {
-                                IconButton(onClick = {
-                                    searchInput = ""
-                                    vm.clearInlineSearch()
-                                }) {
-                                    Icon(
-                                        imageVector = Icons.Default.Close,
-                                        contentDescription = "清除搜索",
-                                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                        modifier = Modifier.size(18.dp),
-                                    )
-                                }
-                            }
-                            IconButton(onClick = { doInlineSearch() }) {
+            OutlinedTextField(
+                value = searchFieldValue,
+                onValueChange = { searchFieldValue = it },
+                modifier = Modifier.fillMaxWidth(),
+                placeholder = {
+                    Text(
+                        text = "多标签用空格或+分隔，-排除（如 纯爱 全彩 -NTR）",
+                        style = MaterialTheme.typography.bodySmall,
+                        maxLines = 1,
+                    )
+                },
+                singleLine = true,
+                shape = RoundedCornerShape(24.dp),
+                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                keyboardActions = KeyboardActions(onSearch = { doInlineSearch() }),
+                trailingIcon = {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        if (searchFieldValue.text.isNotEmpty() || state.isSearchQuery) {
+                            IconButton(onClick = {
+                                searchFieldValue = TextFieldValue("")
+                                vm.clearInlineSearch()
+                            }) {
                                 Icon(
-                                    imageVector = Icons.Default.Search,
-                                    contentDescription = "搜索",
-                                    tint = MaterialTheme.colorScheme.primary,
+                                    imageVector = Icons.Default.Close,
+                                    contentDescription = "清除搜索",
+                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.size(18.dp),
+                                )
+                            }
+                        } else {
+                            IconButton(onClick = {
+                                val clip = clipboard.getText()?.text.orEmpty()
+                                if (clip.isNotBlank()) {
+                                    val t = clip.trim()
+                                    searchFieldValue = TextFieldValue(t, TextRange(t.length))
+                                } else {
+                                    Toast.makeText(context, "剪贴板为空", Toast.LENGTH_SHORT).show()
+                                }
+                            }) {
+                                Icon(
+                                    imageVector = Icons.Filled.ContentPaste,
+                                    contentDescription = "粘贴",
+                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.size(18.dp),
                                 )
                             }
                         }
-                    },
-                    colors = OutlinedTextFieldDefaults.colors(
-                        focusedBorderColor = MaterialTheme.colorScheme.primary,
-                        unfocusedBorderColor = MaterialTheme.colorScheme.outlineVariant,
-                    ),
-                )
-            }
+                        IconButton(onClick = { doInlineSearch() }) {
+                            Icon(
+                                imageVector = Icons.Default.Search,
+                                contentDescription = "搜索",
+                                tint = MaterialTheme.colorScheme.primary,
+                            )
+                        }
+                    }
+                },
+                colors = OutlinedTextFieldDefaults.colors(
+                    focusedBorderColor = MaterialTheme.colorScheme.primary,
+                    unfocusedBorderColor = MaterialTheme.colorScheme.outlineVariant,
+                ),
+            )
+        }
+
+        Box(
+            modifier = Modifier
+                .weight(1f)
+                .fillMaxWidth(),
+        ) {
+            LazyVerticalGrid(
+                columns = GridCells.Fixed(gridColumns),
+                state = gridState,
+                modifier = Modifier.fillMaxSize(),
+                contentPadding = PaddingValues(
+                    horizontal = horizontalPad,
+                    vertical = 6.dp,
+                ),
+                horizontalArrangement = Arrangement.spacedBy(if (gridColumns >= 3) 8.dp else 12.dp),
+                verticalArrangement = Arrangement.spacedBy(if (gridColumns >= 3) 12.dp else 14.dp),
+            ) {
 
             // 3. Primary Category chips (主分类)
             item(span = { GridItemSpan(maxLineSpan) }, key = "cat_primary_row") {
@@ -360,25 +410,42 @@ fun CategoryScreen(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     items(POPULAR_TAG_COMBOS, key = { "combo_${it.label}" }) { combo ->
-                        FilterChip(
-                            selected = state.isSearchQuery && state.activeKeyword == combo.query,
-                            onClick = {
-                                if (onTagComboSearch != null) {
-                                    onTagComboSearch(combo.query)
-                                } else {
-                                    searchInput = combo.query
-                                    vm.searchByKeyword(combo.query, mainTag = 3)
-                                }
-                            },
-                            label = { Text(combo.label) },
+                        val isSelected = state.isSearchQuery && state.activeKeyword == combo.query
+                        Surface(
                             shape = RoundedCornerShape(20.dp),
-                            colors = FilterChipDefaults.filterChipColors(
-                                containerColor = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.55f),
-                                labelColor = MaterialTheme.colorScheme.onSecondaryContainer,
-                                selectedContainerColor = MaterialTheme.colorScheme.primary,
-                                selectedLabelColor = MaterialTheme.colorScheme.onPrimary,
-                            ),
-                        )
+                            color = if (isSelected) {
+                                MaterialTheme.colorScheme.primary
+                            } else {
+                                MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.55f)
+                            },
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(20.dp))
+                                .combinedClickable(
+                                    onClick = {
+                                        if (onTagComboSearch != null) {
+                                            onTagComboSearch(combo.query)
+                                        } else {
+                                            searchFieldValue = TextFieldValue(combo.query, TextRange(combo.query.length))
+                                            vm.searchByKeyword(combo.query, mainTag = 3)
+                                        }
+                                    },
+                                    onLongClick = {
+                                        clipboard.setText(AnnotatedString(combo.query))
+                                        Toast.makeText(context, "已复制标签组合：${combo.query}", Toast.LENGTH_SHORT).show()
+                                    },
+                                ),
+                        ) {
+                            Text(
+                                text = combo.label,
+                                style = MaterialTheme.typography.labelMedium,
+                                color = if (isSelected) {
+                                    MaterialTheme.colorScheme.onPrimary
+                                } else {
+                                    MaterialTheme.colorScheme.onSecondaryContainer
+                                },
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
+                            )
+                        }
                     }
                 }
             }
@@ -445,6 +512,21 @@ fun CategoryScreen(
                             ),
                         )
                     }
+                }
+            }
+
+            // Previous page banner when user jumped to page > 1
+            if (state.startPage > 1 && !state.isLoading && state.items.isNotEmpty()) {
+                item(span = { GridItemSpan(maxLineSpan) }, key = "cat_prev_page") {
+                    LoadPreviousPageBanner(
+                        startPage = state.startPage,
+                        isLoadingPrev = state.isLoadingPrev,
+                        onLoadPrev = { vm.loadPreviousPage() },
+                        onJumpFirst = {
+                            vm.jumpToPage(1)
+                            scope.launch { gridState.scrollToItem(0) }
+                        },
+                    )
                 }
             }
 
@@ -545,12 +627,39 @@ fun CategoryScreen(
             }
         }
 
-        BackToTopButton(
-            visible = showBackToTop,
-            onClick = { scope.launch { gridState.animateScrollToItem(0) } },
-            modifier = Modifier
-                .align(Alignment.BottomEnd)
-                .padding(16.dp),
+            Column(
+                modifier = Modifier
+                    .align(Alignment.BottomEnd)
+                    .padding(16.dp),
+                horizontalAlignment = Alignment.End,
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                if (!state.isLoading && state.items.isNotEmpty()) {
+                    PageJumpPill(
+                        startPage = state.startPage,
+                        currentPage = state.page,
+                        onClick = { showPageJumpDialog = true },
+                    )
+                }
+                BackToTopButton(
+                    visible = showBackToTop,
+                    onClick = { scope.launch { gridState.animateScrollToItem(0) } },
+                )
+            }
+        }
+    }
+
+    if (showPageJumpDialog) {
+        PageJumpDialog(
+            startPage = state.startPage,
+            currentPage = state.page,
+            estimatedTotalPages = state.estimatedTotalPages,
+            lastSavedPage = AppSettings.lastCategoryPage,
+            onJump = { target ->
+                vm.jumpToPage(target)
+                scope.launch { gridState.scrollToItem(0) }
+            },
+            onDismiss = { showPageJumpDialog = false },
         )
     }
 
@@ -642,33 +751,57 @@ fun CategoryScreen(
                             ) {
                                 visibleEntries.forEach { entry ->
                                     val isPicked = multiSelectMode && entry.query in pickedTags
-                                    FilterChip(
-                                        selected = isPicked,
-                                        onClick = {
-                                            if (multiSelectMode) {
-                                                pickedTags = if (isPicked) {
-                                                    pickedTags - entry.query
-                                                } else if (pickedTags.size < 4) {
-                                                    pickedTags + entry.query
-                                                } else {
-                                                    pickedTags
-                                                }
-                                            } else {
-                                                showTagsSheet = false
-                                                if (entry.kind == "search" && (entry.query.contains("+") || entry.query.contains("-")) && onTagComboSearch != null) {
-                                                    onTagComboSearch(entry.query)
-                                                } else {
-                                                    onCategoryClick(entry.label)
-                                                }
-                                            }
-                                        },
-                                        label = { Text(entry.label) },
+                                    Surface(
                                         shape = RoundedCornerShape(16.dp),
-                                        colors = FilterChipDefaults.filterChipColors(
-                                            selectedContainerColor = MaterialTheme.colorScheme.primary,
-                                            selectedLabelColor = MaterialTheme.colorScheme.onPrimary,
+                                        color = if (isPicked) {
+                                            MaterialTheme.colorScheme.primary
+                                        } else {
+                                            MaterialTheme.colorScheme.surfaceContainerHigh
+                                        },
+                                        border = BorderStroke(
+                                            0.5.dp,
+                                            if (isPicked) MaterialTheme.colorScheme.primary
+                                            else MaterialTheme.colorScheme.outlineVariant,
                                         ),
-                                    )
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(16.dp))
+                                            .combinedClickable(
+                                                onClick = {
+                                                    if (multiSelectMode) {
+                                                        pickedTags = if (isPicked) {
+                                                            pickedTags - entry.query
+                                                        } else if (pickedTags.size < 4) {
+                                                            pickedTags + entry.query
+                                                        } else {
+                                                            pickedTags
+                                                        }
+                                                    } else {
+                                                        showTagsSheet = false
+                                                        if (entry.kind == "search" && (entry.query.contains("+") || entry.query.contains("-")) && onTagComboSearch != null) {
+                                                            onTagComboSearch(entry.query)
+                                                        } else {
+                                                            onCategoryClick(entry.label)
+                                                        }
+                                                    }
+                                                },
+                                                onLongClick = {
+                                                    val copyVal = entry.query.ifBlank { entry.label }
+                                                    clipboard.setText(AnnotatedString(copyVal))
+                                                    Toast.makeText(context, "已复制标签：$copyVal", Toast.LENGTH_SHORT).show()
+                                                },
+                                            ),
+                                    ) {
+                                        Text(
+                                            text = entry.label,
+                                            style = MaterialTheme.typography.labelMedium,
+                                            color = if (isPicked) {
+                                                MaterialTheme.colorScheme.onPrimary
+                                            } else {
+                                                MaterialTheme.colorScheme.onSurface
+                                            },
+                                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
+                                        )
+                                    }
                                 }
                             }
                         }
@@ -684,7 +817,7 @@ fun CategoryScreen(
                             if (onTagComboSearch != null) {
                                 onTagComboSearch(combined)
                             } else {
-                                searchInput = combined
+                                searchFieldValue = TextFieldValue(combined, TextRange(combined.length))
                                 vm.searchByKeyword(combined, mainTag = 3)
                             }
                         },

@@ -13,8 +13,8 @@ android {
         applicationId = "com.carya.jm"
         minSdk = 29
         targetSdk = 35
-        versionCode = 8
-        versionName = "4.5.0-hardened"
+        versionCode = 9
+        versionName = "4.6.0-hardened"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 

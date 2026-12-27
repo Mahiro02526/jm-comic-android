@@ -35,6 +35,7 @@ import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
+import java.net.Inet4Address
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.Proxy
@@ -135,11 +136,12 @@ data class DohTestResult(
 object NetworkManager {
 
     val DOH_PRESETS = listOf(
-        DohPreset("cloudflare", "Cloudflare", "https://cloudflare-dns.com/dns-query", listOf("1.1.1.1", "1.0.0.1")),
-        DohPreset("google", "Google", "https://dns.google/dns-query", listOf("8.8.8.8", "8.8.4.4")),
         DohPreset("alidns", "阿里 AliDNS", "https://dns.alidns.com/resolve", listOf("223.5.5.5", "223.6.6.6")),
         DohPreset("dnspod", "腾讯 DNSPod", "https://doh.pub/dns-query", listOf("119.29.29.29")),
+        DohPreset("cloudflare", "Cloudflare", "https://cloudflare-dns.com/dns-query", listOf("1.1.1.1", "1.0.0.1")),
+        DohPreset("google", "Google", "https://dns.google/dns-query", listOf("8.8.8.8", "8.8.4.4")),
         DohPreset("quad9", "Quad9", "https://dns.quad9.net/dns-query", listOf("9.9.9.9", "149.112.112.112")),
+        DohPreset("dnssb", "DNS.SB", "https://doh.dns.sb/dns-query", listOf("185.222.222.222", "45.11.45.11")),
     )
 
     val IMAGE_CDN_CANDIDATES = listOf(
@@ -180,6 +182,7 @@ object NetworkManager {
         "dns.alidns.com" to listOf("223.5.5.5", "223.6.6.6"),
         "doh.pub" to listOf("119.29.29.29"),
         "dns.quad9.net" to listOf("9.9.9.9", "149.112.112.112"),
+        "doh.dns.sb" to listOf("185.222.222.222", "45.11.45.11"),
     )
 
     private val JM_CDN_HOST_REGEX = Regex(
@@ -927,7 +930,14 @@ object NetworkManager {
         }
 
         return try {
-            val sys = Dns.SYSTEM.lookup(host)
+            val rawSys = Dns.SYSTEM.lookup(host)
+            // EhViewer-style IPv4 preference: bypass broken/throttled IPv6 routes on image CDNs
+            val v4 = rawSys.filterIsInstance<Inet4Address>()
+            val sys = when {
+                isJmImageHost(host) && v4.isNotEmpty() -> v4
+                v4.isNotEmpty() -> v4 + rawSys.filter { it !is Inet4Address }
+                else -> rawSys
+            }
             if (sys.isNotEmpty()) {
                 dnsCache[host] = DnsCacheEntry(sys, now + 2 * 60 * 1000L, viaDoh = false)
                 sys to false

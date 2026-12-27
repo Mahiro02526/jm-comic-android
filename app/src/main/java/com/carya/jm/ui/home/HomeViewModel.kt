@@ -86,6 +86,7 @@ data class HomeUiState(
     val items: List<ComicItem> = emptyList(),
     val isLoading: Boolean = false,
     val isLoadingMore: Boolean = false,
+    val isLoadingPrev: Boolean = false,
     val error: String? = null,
     val time: String = "a",
     val category: String = "0",
@@ -94,13 +95,23 @@ data class HomeUiState(
     val activeKeyword: String = "",
     val searchMainTag: Int = 0,
     val isSearchQuery: Boolean = false,
+    val startPage: Int = 1,
     val page: Int = 1,
+    val totalCount: Int = 0,
+    val isMultiTag: Boolean = false,
     val hasMore: Boolean = true,
     val hasSearched: Boolean = false,
     val weeklyItems: List<ComicItem> = emptyList(),
     val weeklyTitle: String = "每周必看",
     val isWeeklyLoading: Boolean = false,
-)
+) {
+    val estimatedTotalPages: Int
+        get() {
+            if (totalCount <= 0) return 0
+            val perPage = if (isMultiTag) 24 else 80
+            return ((totalCount + perPage - 1) / perPage).coerceAtLeast(page)
+        }
+}
 
 class HomeViewModel(
     initialQuery: ComicQuery = ComicQuery(),
@@ -191,36 +202,43 @@ class HomeViewModel(
         }
     }
 
-    fun loadComics() {
+    fun loadComics(targetPage: Int = 1) {
+        val safePage = targetPage.coerceAtLeast(1)
         loadJob?.cancel()
         loadMoreJob?.cancel()
         _state.value = _state.value.copy(
             isLoading = true,
             isLoadingMore = false,
+            isLoadingPrev = false,
             error = null,
             items = emptyList(),
-            page = 1,
+            startPage = safePage,
+            page = safePage,
             hasMore = true,
         )
 
         loadJob = viewModelScope.launch {
             try {
                 val s = _state.value
-                val result = fetchPage(1, s.time, s.category, s.subCategory, s.orderBy)
+                val result = fetchPage(safePage, s.time, s.category, s.subCategory, s.orderBy)
                 if (result.optBoolean("ok", false)) {
                     val items = parseComicItems(result).distinctBy { it.id }
                     val rawCount = result.optInt("raw_count", items.size)
                     val isSingle = result.optBoolean("single", false)
                     val isMultiTag = result.optBoolean("multi_tag", false)
-                    val totalMatched = result.optInt("total", items.size)
-                    if (useCache && query.kind == "filter" && s.subCategory.isEmpty()) {
+                    val totalMatched = result.optInt("total", 0)
+                    if (safePage == 1 && useCache && query.kind == "filter" && s.subCategory.isEmpty()) {
                         CacheManager.get().cacheHomeComics(items, s.time, s.category, s.orderBy)
                     }
                     _state.value = _state.value.copy(
                         items = items,
                         isLoading = false,
+                        startPage = safePage,
+                        page = safePage,
+                        totalCount = totalMatched,
+                        isMultiTag = isMultiTag,
                         hasMore = !isSingle && if (isMultiTag) {
-                            items.size >= 24 || items.size < totalMatched
+                            items.size >= 24 || (safePage * 24) < totalMatched
                         } else {
                             items.isNotEmpty() || rawCount > 0
                         },
@@ -238,6 +256,46 @@ class HomeViewModel(
                     isLoading = false,
                     error = e.message ?: "网络错误",
                 )
+            }
+        }
+    }
+
+    /** EhViewer-style direct jump to any 1-based page number. */
+    fun jumpToPage(targetPage: Int) {
+        loadComics(targetPage.coerceAtLeast(1))
+    }
+
+    /** When user jumped to page > 1, allow prepending the preceding page smoothly. */
+    fun loadPreviousPage() {
+        val current = _state.value
+        if (current.startPage <= 1 || current.isLoading || current.isLoadingPrev) return
+        val prevPage = current.startPage - 1
+        _state.value = current.copy(isLoadingPrev = true)
+        viewModelScope.launch {
+            try {
+                val result = fetchPage(
+                    prevPage,
+                    current.time,
+                    current.category,
+                    current.subCategory,
+                    current.orderBy,
+                )
+                if (result.optBoolean("ok", false)) {
+                    val existingIds = current.items.map { it.id }.toSet()
+                    val parsed = parseComicItems(result).distinctBy { it.id }
+                    val newItems = parsed.filter { it.id !in existingIds }
+                    _state.value = _state.value.copy(
+                        items = newItems + current.items,
+                        startPage = prevPage,
+                        isLoadingPrev = false,
+                    )
+                } else {
+                    _state.value = _state.value.copy(isLoadingPrev = false)
+                }
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                _state.value = _state.value.copy(isLoadingPrev = false)
             }
         }
     }

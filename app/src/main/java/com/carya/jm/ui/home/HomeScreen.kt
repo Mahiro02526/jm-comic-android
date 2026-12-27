@@ -1,8 +1,11 @@
 package com.carya.jm.ui.home
 
+import android.widget.Toast
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -31,6 +34,7 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.ContentPaste
 import androidx.compose.material.icons.filled.LocalFireDepartment
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
@@ -57,8 +61,14 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.viewmodel.compose.viewModel
@@ -66,10 +76,13 @@ import com.carya.jm.data.settings.AppSettings
 import com.carya.jm.ui.category.POPULAR_TAG_COMBOS
 import com.carya.jm.ui.components.BackToTopButton
 import com.carya.jm.ui.components.ComicCard
+import com.carya.jm.ui.components.LoadPreviousPageBanner
+import com.carya.jm.ui.components.PageJumpDialog
+import com.carya.jm.ui.components.PageJumpPill
 import com.carya.jm.ui.components.PreloadCovers
 import kotlinx.coroutines.launch
 
-@OptIn(ExperimentalLayoutApi::class)
+@OptIn(ExperimentalLayoutApi::class, ExperimentalFoundationApi::class)
 @Composable
 fun HomeScreen(
     onComicClick: (com.carya.jm.data.model.ComicItem) -> Unit,
@@ -91,15 +104,28 @@ fun HomeScreen(
     val gridColumns by AppSettings.gridColumnsFlow.collectAsState()
     val gridState = rememberLazyGridState()
     val scope = rememberCoroutineScope()
+    val context = LocalContext.current
+    val clipboard = LocalClipboardManager.current
 
-    var searchText by rememberSaveable { mutableStateOf(initialSearchQuery) }
+    var searchFieldValue by rememberSaveable(stateSaver = TextFieldValue.Saver) {
+        mutableStateOf(TextFieldValue(initialSearchQuery, TextRange(initialSearchQuery.length)))
+    }
+    var showPageJumpDialog by remember { mutableStateOf(false) }
+
+    // Remember last browsed page on main Home screen for 1-tap resume in Jump dialog
+    val isMainHome = !searchMode && onBack == null && showFilters
+    LaunchedEffect(state.page, isMainHome) {
+        if (isMainHome && state.page > 1) {
+            AppSettings.lastHomePage = state.page
+        }
+    }
 
     // If navigated to SearchScreen from a clickable Tag or Author, trigger search immediately;
     // only fetch Weekly Must-Watch on the search landing screen (avoid wasted API call on direct tag search)
     LaunchedEffect(searchMode, initialSearchQuery, initialSearchMainTag) {
         if (searchMode) {
             if (initialSearchQuery.isNotBlank() && !state.hasSearched) {
-                searchText = initialSearchQuery
+                searchFieldValue = TextFieldValue(initialSearchQuery, TextRange(initialSearchQuery.length))
                 viewModel.searchByKeyword(initialSearchQuery, mainTag = initialSearchMainTag)
                 onSearchSubmit(initialSearchQuery.trim())
             } else if (initialSearchQuery.isBlank() && !state.hasSearched) {
@@ -108,13 +134,15 @@ fun HomeScreen(
         }
     }
 
-    val headerCount = remember(showFilters, searchMode, state.hasSearched, state.category, state.isSearchQuery) {
-        when {
-            searchMode && state.hasSearched -> 5
-            searchMode -> 2
+    val headerCount = remember(showFilters, searchMode, state.hasSearched, state.category, state.isSearchQuery, state.startPage) {
+        val prevBanner = if (state.startPage > 1) 1 else 0
+        val base = when {
+            searchMode && state.hasSearched -> 4
+            searchMode -> 1
             showFilters -> if (state.category != "0" && !state.isSearchQuery) 5 else 4
             else -> 1
         }
+        base + prevBanner
     }
     val coverUrls = remember(state.items) { state.items.map { it.coverUrl } }
     PreloadCovers(
@@ -125,11 +153,14 @@ fun HomeScreen(
     )
 
     val doSearch = {
-        viewModel.searchByKeyword(searchText, mainTag = state.searchMainTag)
-        if (searchText.isNotBlank()) {
-            onSearchSubmit(searchText.trim())
+        val kw = searchFieldValue.text
+        viewModel.searchByKeyword(kw, mainTag = state.searchMainTag)
+        if (kw.isNotBlank()) {
+            onSearchSubmit(kw.trim())
         }
     }
+
+    val canJumpPage = !searchMode || state.hasSearched
 
     val shouldLoadMore by remember {
         derivedStateOf {
@@ -153,38 +184,60 @@ fun HomeScreen(
         derivedStateOf { gridState.firstVisibleItemIndex > 0 }
     }
 
-    Box(
+    Column(
         modifier = modifier
             .fillMaxSize()
             .background(MaterialTheme.colorScheme.background),
     ) {
-        LazyVerticalGrid(
-            columns = GridCells.Fixed(gridColumns),
-            state = gridState,
-            modifier = Modifier.fillMaxSize(),
-            contentPadding = PaddingValues(
-                horizontal = if (gridColumns >= 3) 14.dp else 18.dp,
-                vertical = 8.dp,
-            ),
-            horizontalArrangement = Arrangement.spacedBy(if (gridColumns >= 3) 8.dp else 12.dp),
-            verticalArrangement = Arrangement.spacedBy(if (gridColumns >= 3) 12.dp else 14.dp),
+        // Pin SearchBarHeader OUTSIDE LazyVerticalGrid so Android text selection, copy, cut & paste handles work reliably
+        if (searchMode) {
+            SearchBarHeader(
+                value = searchFieldValue,
+                onValueChange = { searchFieldValue = it },
+                onSearch = doSearch,
+                onClear = { searchFieldValue = TextFieldValue("") },
+                onPaste = {
+                    val clip = clipboard.getText()?.text.orEmpty()
+                    if (clip.isNotBlank()) {
+                        val combined = if (searchFieldValue.text.isBlank()) {
+                            clip.trim()
+                        } else {
+                            "${searchFieldValue.text.trimEnd()} ${clip.trim()}"
+                        }
+                        searchFieldValue = TextFieldValue(combined, TextRange(combined.length))
+                    } else {
+                        Toast.makeText(context, "剪贴板为空", Toast.LENGTH_SHORT).show()
+                    }
+                },
+                onBack = onBack,
+                modifier = Modifier.padding(horizontal = if (gridColumns >= 3) 14.dp else 18.dp),
+            )
+        }
+
+        Box(
+            modifier = Modifier
+                .weight(1f)
+                .fillMaxWidth(),
         ) {
-            // Header
-            item(span = { GridItemSpan(maxLineSpan) }) {
-                if (searchMode) {
-                    SearchBarHeader(
-                        text = searchText,
-                        onTextChange = { searchText = it },
-                        onSearch = doSearch,
-                        onClear = { searchText = "" },
-                        onBack = onBack,
-                    )
-                } else {
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .statusBarsPadding(),
-                    ) {
+            LazyVerticalGrid(
+                columns = GridCells.Fixed(gridColumns),
+                state = gridState,
+                modifier = Modifier.fillMaxSize(),
+                contentPadding = PaddingValues(
+                    horizontal = if (gridColumns >= 3) 14.dp else 18.dp,
+                    vertical = 8.dp,
+                ),
+                horizontalArrangement = Arrangement.spacedBy(if (gridColumns >= 3) 8.dp else 12.dp),
+                verticalArrangement = Arrangement.spacedBy(if (gridColumns >= 3) 12.dp else 14.dp),
+            ) {
+                // Header (non-search mode)
+                if (!searchMode) {
+                    item(span = { GridItemSpan(maxLineSpan) }, key = "home_header") {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .statusBarsPadding(),
+                        ) {
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -441,6 +494,21 @@ fun HomeScreen(
                 }
             }
 
+            // --- Jump-to-page previous-page banner (when jumped to page > 1) ---
+            if (state.startPage > 1 && !state.isLoading && state.items.isNotEmpty()) {
+                item(span = { GridItemSpan(maxLineSpan) }, key = "prev_page_banner") {
+                    LoadPreviousPageBanner(
+                        startPage = state.startPage,
+                        isLoadingPrev = state.isLoadingPrev,
+                        onLoadPrev = { viewModel.loadPreviousPage() },
+                        onJumpFirst = {
+                            viewModel.jumpToPage(1)
+                            scope.launch { gridState.scrollToItem(0) }
+                        },
+                    )
+                }
+            }
+
             // --- Initial loading state ---
             if (state.isLoading && state.items.isEmpty()) {
                 item(span = { GridItemSpan(maxLineSpan) }) {
@@ -532,34 +600,44 @@ fun HomeScreen(
                                     verticalArrangement = Arrangement.spacedBy(4.dp),
                                 ) {
                                     searchHistory.forEach { keyword ->
-                                        FilterChip(
-                                            selected = false,
-                                            onClick = {
-                                                searchText = keyword
-                                                viewModel.searchByKeyword(keyword)
-                                                onSearchSubmit(keyword)
-                                            },
-                                            label = {
+                                        Surface(
+                                            shape = RoundedCornerShape(16.dp),
+                                            color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                                            modifier = Modifier
+                                                .clip(RoundedCornerShape(16.dp))
+                                                .combinedClickable(
+                                                    onClick = {
+                                                        searchFieldValue = TextFieldValue(keyword, TextRange(keyword.length))
+                                                        viewModel.searchByKeyword(keyword, mainTag = state.searchMainTag)
+                                                        onSearchSubmit(keyword)
+                                                    },
+                                                    onLongClick = {
+                                                        clipboard.setText(AnnotatedString(keyword))
+                                                        Toast.makeText(context, "已复制：$keyword", Toast.LENGTH_SHORT).show()
+                                                    },
+                                                ),
+                                        ) {
+                                            Row(
+                                                modifier = Modifier.padding(start = 12.dp, end = 8.dp, top = 6.dp, bottom = 6.dp),
+                                                verticalAlignment = Alignment.CenterVertically,
+                                            ) {
                                                 Text(
                                                     text = keyword,
                                                     style = MaterialTheme.typography.bodySmall,
+                                                    color = MaterialTheme.colorScheme.onSurface,
                                                     maxLines = 1,
                                                 )
-                                            },
-                                            trailingIcon = {
+                                                Spacer(modifier = Modifier.width(6.dp))
                                                 Icon(
                                                     imageVector = Icons.Default.Close,
                                                     contentDescription = "删除历史记录",
+                                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
                                                     modifier = Modifier
-                                                        .size(16.dp)
+                                                        .size(15.dp)
                                                         .clickable { onRemoveHistoryItem(keyword) },
                                                 )
-                                            },
-                                            colors = FilterChipDefaults.filterChipColors(
-                                                containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
-                                                labelColor = MaterialTheme.colorScheme.onSurface,
-                                            ),
-                                        )
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -585,26 +663,31 @@ fun HomeScreen(
                                 verticalArrangement = Arrangement.spacedBy(4.dp),
                             ) {
                                 POPULAR_TAG_COMBOS.forEach { combo ->
-                                    FilterChip(
-                                        selected = false,
-                                        onClick = {
-                                            searchText = combo.query
-                                            viewModel.searchByKeyword(combo.query, mainTag = 3)
-                                            onSearchSubmit(combo.query)
-                                        },
-                                        label = {
-                                            Text(
-                                                text = combo.label,
-                                                style = MaterialTheme.typography.bodySmall,
-                                                maxLines = 1,
-                                            )
-                                        },
+                                    Surface(
                                         shape = RoundedCornerShape(16.dp),
-                                        colors = FilterChipDefaults.filterChipColors(
-                                            containerColor = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.65f),
-                                            labelColor = MaterialTheme.colorScheme.onSecondaryContainer,
-                                        ),
-                                    )
+                                        color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.65f),
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(16.dp))
+                                            .combinedClickable(
+                                                onClick = {
+                                                    searchFieldValue = TextFieldValue(combo.query, TextRange(combo.query.length))
+                                                    viewModel.searchByKeyword(combo.query, mainTag = 3)
+                                                    onSearchSubmit(combo.query)
+                                                },
+                                                onLongClick = {
+                                                    clipboard.setText(AnnotatedString(combo.query))
+                                                    Toast.makeText(context, "已复制标签组合：${combo.query}", Toast.LENGTH_SHORT).show()
+                                                },
+                                            ),
+                                    ) {
+                                        Text(
+                                            text = combo.label,
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                            maxLines = 1,
+                                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                                        )
+                                    }
                                 }
                             }
                         }
@@ -734,28 +817,57 @@ fun HomeScreen(
             }
         }
 
-        BackToTopButton(
-            visible = showBackToTop,
-            onClick = {
-                scope.launch { gridState.animateScrollToItem(0) }
+            Column(
+                modifier = Modifier
+                    .align(Alignment.BottomEnd)
+                    .padding(16.dp),
+                horizontalAlignment = Alignment.End,
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                if (canJumpPage && !state.isLoading && state.items.isNotEmpty()) {
+                    PageJumpPill(
+                        startPage = state.startPage,
+                        currentPage = state.page,
+                        onClick = { showPageJumpDialog = true },
+                    )
+                }
+                BackToTopButton(
+                    visible = showBackToTop,
+                    onClick = {
+                        scope.launch { gridState.animateScrollToItem(0) }
+                    },
+                )
+            }
+        }
+    }
+
+    if (showPageJumpDialog) {
+        PageJumpDialog(
+            startPage = state.startPage,
+            currentPage = state.page,
+            estimatedTotalPages = state.estimatedTotalPages,
+            lastSavedPage = if (isMainHome) AppSettings.lastHomePage else 0,
+            onJump = { target ->
+                viewModel.jumpToPage(target)
+                scope.launch { gridState.scrollToItem(0) }
             },
-            modifier = Modifier
-                .align(Alignment.BottomEnd)
-                .padding(16.dp),
+            onDismiss = { showPageJumpDialog = false },
         )
     }
 }
 
 @Composable
 private fun SearchBarHeader(
-    text: String,
-    onTextChange: (String) -> Unit,
+    value: TextFieldValue,
+    onValueChange: (TextFieldValue) -> Unit,
     onSearch: () -> Unit,
     onClear: () -> Unit,
+    onPaste: () -> Unit,
     onBack: (() -> Unit)?,
+    modifier: Modifier = Modifier,
 ) {
     Row(
-        modifier = Modifier
+        modifier = modifier
             .fillMaxWidth()
             .statusBarsPadding()
             .padding(vertical = 8.dp),
@@ -771,8 +883,8 @@ private fun SearchBarHeader(
             }
         }
         OutlinedTextField(
-            value = text,
-            onValueChange = onTextChange,
+            value = value,
+            onValueChange = onValueChange,
             modifier = Modifier
                 .weight(1f)
                 .padding(end = 4.dp),
@@ -789,11 +901,20 @@ private fun SearchBarHeader(
             keyboardActions = KeyboardActions(onSearch = { onSearch() }),
             trailingIcon = {
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    if (text.isNotEmpty()) {
+                    if (value.text.isNotEmpty()) {
                         IconButton(onClick = onClear) {
                             Icon(
                                 imageVector = Icons.Default.Close,
                                 contentDescription = "清除",
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.size(18.dp),
+                            )
+                        }
+                    } else {
+                        IconButton(onClick = onPaste) {
+                            Icon(
+                                imageVector = Icons.Filled.ContentPaste,
+                                contentDescription = "粘贴",
                                 tint = MaterialTheme.colorScheme.onSurfaceVariant,
                                 modifier = Modifier.size(18.dp),
                             )

@@ -1,8 +1,11 @@
 package com.carya.jm.ui.detail
 
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -583,6 +586,7 @@ fun ComicDetailScreen(
 // Header: cover, title, author, tags, description, read button
 // ---------------------------------------------------------------------------
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun DetailHeader(
     detail: ComicDetail,
@@ -626,21 +630,37 @@ private fun DetailHeader(
             Column(
                 modifier = Modifier.weight(1f),
             ) {
-                Text(
-                    text = detail.title,
-                    style = MaterialTheme.typography.titleMedium,
-                    fontWeight = FontWeight.Bold,
-                    color = MaterialTheme.colorScheme.onSurface,
-                    maxLines = 3,
-                    overflow = TextOverflow.Ellipsis,
-                )
+                SelectionContainer {
+                    Text(
+                        text = detail.title,
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.Bold,
+                        color = MaterialTheme.colorScheme.onSurface,
+                        maxLines = 3,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
 
                 if (detail.author.isNotBlank()) {
+                    val clipboard = LocalClipboardManager.current
+                    val ctx = LocalContext.current
                     Spacer(modifier = Modifier.height(8.dp))
                     Surface(
-                        onClick = { onAuthorClick(detail.author) },
                         shape = RoundedCornerShape(8.dp),
                         color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(8.dp))
+                            .combinedClickable(
+                                onClick = { onAuthorClick(detail.author) },
+                                onLongClick = {
+                                    clipboard.setText(AnnotatedString(detail.author))
+                                    android.widget.Toast.makeText(
+                                        ctx,
+                                        "已复制作者: ${detail.author}",
+                                        android.widget.Toast.LENGTH_SHORT,
+                                    ).show()
+                                },
+                            ),
                     ) {
                         Row(
                             modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
@@ -717,12 +737,14 @@ private fun DetailHeader(
                 text = "简介",
                 modifier = Modifier.padding(start = 20.dp, top = 12.dp),
             )
-            Text(
-                text = detail.description,
-                style = MaterialTheme.typography.bodyMedium,
-                color = MaterialTheme.colorScheme.onSurface,
-                modifier = Modifier.padding(horizontal = 20.dp, vertical = 6.dp),
-            )
+            SelectionContainer {
+                Text(
+                    text = detail.description,
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurface,
+                    modifier = Modifier.padding(horizontal = 20.dp, vertical = 6.dp),
+                )
+            }
         }
 
         if (detail.episodes.isNotEmpty()) {
@@ -818,11 +840,13 @@ private fun CommentItemView(
 
         Spacer(modifier = Modifier.height(4.dp))
 
-        Text(
-            text = comment.content,
-            style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurface,
-        )
+        SelectionContainer {
+            Text(
+                text = comment.content,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurface,
+            )
+        }
 
         Row(
             modifier = Modifier.padding(top = 4.dp),
@@ -1169,11 +1193,16 @@ private fun JmIdChip(jmId: String) {
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun LazyTagRow(
     tags: List<String>,
     onTagClick: (String) -> Unit,
 ) {
+    val clipboard = LocalClipboardManager.current
+    val context = LocalContext.current
+    var longPressedTag by remember { mutableStateOf<String?>(null) }
+
     LazyRow(
         modifier = Modifier.fillMaxWidth(),
         contentPadding = PaddingValues(horizontal = 20.dp),
@@ -1181,10 +1210,15 @@ private fun LazyTagRow(
     ) {
         items(tags) { tag ->
             Surface(
-                onClick = { onTagClick(tag) },
                 shape = RoundedCornerShape(16.dp),
                 color = MaterialTheme.colorScheme.surfaceContainerHigh,
                 border = BorderStroke(0.5.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f)),
+                modifier = Modifier
+                    .clip(RoundedCornerShape(16.dp))
+                    .combinedClickable(
+                        onClick = { onTagClick(tag) },
+                        onLongClick = { longPressedTag = tag },
+                    ),
             ) {
                 Text(
                     text = "# $tag",
@@ -1194,5 +1228,76 @@ private fun LazyTagRow(
                 )
             }
         }
+    }
+
+    val activeTag = longPressedTag
+    if (activeTag != null) {
+        androidx.compose.material3.AlertDialog(
+            onDismissRequest = { longPressedTag = null },
+            title = { Text("标签操作") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        text = "可长按下方文字自由划选，或直接点击快捷复制：",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Surface(
+                        shape = RoundedCornerShape(8.dp),
+                        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        SelectionContainer {
+                            Text(
+                                text = activeTag,
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.SemiBold,
+                                color = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                            )
+                        }
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedButton(
+                            onClick = {
+                                clipboard.setText(AnnotatedString("+$activeTag"))
+                                android.widget.Toast.makeText(context, "已复制: +$activeTag", android.widget.Toast.LENGTH_SHORT).show()
+                                longPressedTag = null
+                            },
+                            modifier = Modifier.weight(1f),
+                        ) {
+                            Text("复制 +标签")
+                        }
+                        OutlinedButton(
+                            onClick = {
+                                clipboard.setText(AnnotatedString("-$activeTag"))
+                                android.widget.Toast.makeText(context, "已复制: -$activeTag", android.widget.Toast.LENGTH_SHORT).show()
+                                longPressedTag = null
+                            },
+                            modifier = Modifier.weight(1f),
+                        ) {
+                            Text("复制 -排除")
+                        }
+                    }
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = {
+                    longPressedTag = null
+                    onTagClick(activeTag)
+                }) {
+                    Text("搜索该标签")
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    clipboard.setText(AnnotatedString(activeTag))
+                    android.widget.Toast.makeText(context, "已复制标签: $activeTag", android.widget.Toast.LENGTH_SHORT).show()
+                    longPressedTag = null
+                }) {
+                    Text("复制标签")
+                }
+            },
+        )
     }
 }
