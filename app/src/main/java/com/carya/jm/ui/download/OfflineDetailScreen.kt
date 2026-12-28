@@ -3,10 +3,12 @@ package com.carya.jm.ui.download
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -26,16 +28,23 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material.icons.filled.IosShare
+import androidx.compose.material.icons.filled.OpenInNew
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.SelectAll
 import androidx.compose.material.icons.filled.UploadFile
+import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material.icons.outlined.Circle
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -70,7 +79,9 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -85,6 +96,9 @@ import com.carya.jm.data.download.DownloadedComic
 import com.carya.jm.data.download.ExportProgress
 import com.carya.jm.data.download.LocalComicImporter
 import com.carya.jm.data.model.Episode
+import com.carya.jm.data.model.parseComicDetail
+import com.carya.jm.data.network.NetworkManager
+import com.carya.jm.data.python.PythonService
 import com.carya.jm.data.settings.AppSettings
 import com.carya.jm.ui.reader.ImageDescrambler
 import kotlinx.coroutines.CancellationException
@@ -113,22 +127,29 @@ private fun formatFileSize(bytes: Long): String = when {
  * - 支持单章或批量删除章节，无需整本删除
  * - 支持追加导入本地 CBZ / ZIP / PDF 作为新章节
  */
-@OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class, ExperimentalLayoutApi::class)
 @Composable
 fun OfflineDetailScreen(
     albumId: String,
     onBack: () -> Unit,
     onReadChapter: (albumId: String, photoId: String, episodes: List<Episode>) -> Unit,
+    onTagClick: (String) -> Unit = {},
+    onAuthorClick: (String) -> Unit = {},
+    onOpenOnlineDetail: ((String) -> Unit)? = null,
 ) {
     val context = LocalContext.current
+    val clipboard = LocalClipboardManager.current
     val scope = rememberCoroutineScope()
     val downloadsVersion by DownloadManager.get().downloadsVersion.collectAsState()
     val progressVersion by CacheManager.get().progressVersion.collectAsState()
+    val isLocalImport = albumId.startsWith("local_")
 
     var comic by remember { mutableStateOf<DownloadedComic?>(null) }
     var chapters by remember { mutableStateOf<List<ChapterStorageInfo>>(emptyList()) }
     var savedProgress by remember { mutableStateOf<ReadingProgress?>(null) }
     var isLoading by remember { mutableStateOf(true) }
+    var isHydratingMetadata by remember { mutableStateOf(false) }
+    var triedAutoHydrate by remember(albumId) { mutableStateOf(false) }
 
     var selectedChapterIds by remember { mutableStateOf<Set<String>>(emptySet()) }
     val isMultiSelect = selectedChapterIds.isNotEmpty()
@@ -140,9 +161,72 @@ fun OfflineDetailScreen(
     var exportProgress by remember { mutableStateOf<ExportProgress?>(null) }
     var importStatus by remember { mutableStateOf<String?>(null) }
 
+    fun syncOnlineMetadata(showFeedback: Boolean) {
+        if (isLocalImport || isHydratingMetadata) return
+        isHydratingMetadata = true
+        scope.launch {
+            val synced = try {
+                withContext(Dispatchers.IO) {
+                    val res = PythonService().getAlbumDetail(albumId)
+                    val detail = parseComicDetail(res)
+                    if (detail != null) {
+                        CacheManager.get().cacheAlbumDetail(detail)
+                        DownloadManager.get().updateComicMetadata(albumId, detail)
+                        true
+                    } else {
+                        false
+                    }
+                }
+            } catch (_: Exception) {
+                false
+            } finally {
+                isHydratingMetadata = false
+            }
+            if (showFeedback) {
+                Toast.makeText(
+                    context,
+                    if (synced) "已同步漫画简介、标签与统计信息" else "同步失败，当前可能处于离线状态",
+                    Toast.LENGTH_SHORT,
+                ).show()
+            }
+        }
+    }
+
+    fun openChapterForReading(targetComic: DownloadedComic, episode: Episode) {
+        if (!AppSettings.incognitoMode && !isLocalImport) {
+            scope.launch(Dispatchers.IO) {
+                CacheManager.get().addHistory(
+                    albumId = albumId,
+                    title = targetComic.title,
+                    author = targetComic.author,
+                    coverUrl = targetComic.coverUrl,
+                    chapterId = episode.id,
+                    chapterTitle = episode.title,
+                )
+            }
+        }
+        onReadChapter(albumId, episode.id, targetComic.episodes)
+    }
+
     LaunchedEffect(albumId, downloadsVersion, progressVersion) {
         val loaded = withContext(Dispatchers.IO) {
-            val c = DownloadManager.get().getComic(albumId)
+            var c = DownloadManager.get().getComic(albumId)
+            if (c != null && !isLocalImport) {
+                val cached = CacheManager.get().getCachedAlbumDetail(albumId)
+                val needsCacheMerge = cached != null && (
+                    (c.description.isBlank() && cached.description.isNotBlank()) ||
+                        (c.tags.isEmpty() && cached.tags.isNotEmpty()) ||
+                        (c.pubDate.isBlank() && cached.pubDate.isNotBlank()) ||
+                        (c.updateDate.isBlank() && cached.updateDate.isNotBlank()) ||
+                        (c.likes.isBlank() && cached.likes.isNotBlank()) ||
+                        (c.views.isBlank() && cached.views.isNotBlank()) ||
+                        (c.author.isBlank() && cached.author.isNotBlank())
+                    )
+                if (needsCacheMerge && cached != null) {
+                    DownloadManager.get().updateComicMetadata(albumId, cached)
+                    c = DownloadManager.get().getComic(albumId) ?: c
+                }
+            }
             val chs = c?.episodes?.map { ep -> DownloadManager.get().inspectChapter(albumId, ep) } ?: emptyList()
             val prog = CacheManager.get().getReadingProgress(albumId)
             Triple(c, chs, prog)
@@ -151,8 +235,13 @@ fun OfflineDetailScreen(
         chapters = loaded.second
         savedProgress = loaded.third
         isLoading = false
-        if (loaded.first == null) {
+        val c = loaded.first
+        if (c == null) {
             onBack()
+        } else if (!isLocalImport && !triedAutoHydrate && c.tags.isEmpty() && c.description.isBlank()) {
+            // Silently hydrate metadata once in background for older downloads (never blocks offline viewing)
+            triedAutoHydrate = true
+            syncOnlineMetadata(showFeedback = false)
         }
     }
 
@@ -288,6 +377,21 @@ fun OfflineDetailScreen(
                             Icon(Icons.Default.Delete, contentDescription = "删除选中章节")
                         }
                     } else {
+                        if (!isLocalImport) {
+                            IconButton(
+                                onClick = { syncOnlineMetadata(showFeedback = true) },
+                                enabled = !isHydratingMetadata,
+                            ) {
+                                if (isHydratingMetadata) {
+                                    CircularProgressIndicator(
+                                        modifier = Modifier.size(18.dp),
+                                        strokeWidth = 2.dp,
+                                    )
+                                } else {
+                                    Icon(Icons.Default.Refresh, contentDescription = "同步在线详情信息")
+                                }
+                            }
+                        }
                         IconButton(onClick = {
                             appendChaptersLauncher.launch(
                                 arrayOf(
@@ -353,24 +457,35 @@ fun OfflineDetailScreen(
                     contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    // Header Card
+                    // Rich Header Card matching Online ComicDetailScreen
                     item(key = "offline_header") {
                         Column(modifier = Modifier.fillMaxWidth()) {
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
-                                verticalAlignment = Alignment.CenterVertically,
+                                verticalAlignment = Alignment.Top,
                             ) {
                                 Box(
                                     modifier = Modifier
-                                        .width(92.dp)
+                                        .width(116.dp)
                                         .aspectRatio(0.75f)
-                                        .clip(RoundedCornerShape(10.dp))
+                                        .clip(RoundedCornerShape(12.dp))
                                         .background(MaterialTheme.colorScheme.surfaceVariant),
+                                    contentAlignment = Alignment.Center,
                                 ) {
                                     if (coverModel != null) {
+                                        val coverCacheKey = remember(currentComic.coverUrl) {
+                                            if (currentComic.coverUrl.startsWith("http")) {
+                                                NetworkManager.normalizeCoverCacheKey(currentComic.coverUrl)
+                                            } else {
+                                                null
+                                            }
+                                        }
                                         AsyncImage(
                                             model = ImageRequest.Builder(context)
                                                 .data(coverModel)
+                                                .apply {
+                                                    if (coverCacheKey != null) diskCacheKey(coverCacheKey)
+                                                }
                                                 .crossfade(true)
                                                 .build(),
                                             contentDescription = currentComic.title,
@@ -381,26 +496,190 @@ fun OfflineDetailScreen(
                                 }
                                 Spacer(modifier = Modifier.width(14.dp))
                                 Column(modifier = Modifier.weight(1f)) {
-                                    Text(
-                                        text = currentComic.title,
-                                        style = MaterialTheme.typography.titleMedium,
-                                        fontWeight = FontWeight.Bold,
-                                        maxLines = 2,
-                                        overflow = TextOverflow.Ellipsis,
-                                    )
-                                    if (currentComic.author.isNotBlank()) {
-                                        Spacer(modifier = Modifier.height(4.dp))
+                                    SelectionContainer {
                                         Text(
-                                            text = currentComic.author,
+                                            text = currentComic.title,
+                                            style = MaterialTheme.typography.titleMedium,
+                                            fontWeight = FontWeight.Bold,
+                                            color = MaterialTheme.colorScheme.onSurface,
+                                            maxLines = 3,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    }
+
+                                    if (currentComic.author.isNotBlank()) {
+                                        Spacer(modifier = Modifier.height(6.dp))
+                                        Surface(
+                                            shape = RoundedCornerShape(8.dp),
+                                            color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                                            modifier = Modifier
+                                                .clip(RoundedCornerShape(8.dp))
+                                                .combinedClickable(
+                                                    onClick = { onAuthorClick(currentComic.author) },
+                                                    onLongClick = {
+                                                        clipboard.setText(AnnotatedString(currentComic.author))
+                                                        Toast.makeText(
+                                                            context,
+                                                            "已复制作者: ${currentComic.author}",
+                                                            Toast.LENGTH_SHORT,
+                                                        ).show()
+                                                    },
+                                                ),
+                                        ) {
+                                            Row(
+                                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                                                verticalAlignment = Alignment.CenterVertically,
+                                            ) {
+                                                Text(
+                                                    text = "作者: ${currentComic.author}",
+                                                    style = MaterialTheme.typography.labelMedium,
+                                                    color = MaterialTheme.colorScheme.primary,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis,
+                                                )
+                                                Spacer(modifier = Modifier.width(4.dp))
+                                                Icon(
+                                                    imageVector = Icons.Default.Search,
+                                                    contentDescription = "搜索该作者",
+                                                    tint = MaterialTheme.colorScheme.primary,
+                                                    modifier = Modifier.size(13.dp),
+                                                )
+                                            }
+                                        }
+                                    }
+
+                                    if (!isLocalImport && currentComic.albumId.isNotBlank()) {
+                                        Spacer(modifier = Modifier.height(6.dp))
+                                        Surface(
+                                            shape = RoundedCornerShape(6.dp),
+                                            color = MaterialTheme.colorScheme.secondaryContainer,
+                                            modifier = Modifier
+                                                .clip(RoundedCornerShape(6.dp))
+                                                .clickable {
+                                                    clipboard.setText(AnnotatedString(currentComic.albumId))
+                                                    Toast.makeText(
+                                                        context,
+                                                        "已复制 JM号: ${currentComic.albumId}",
+                                                        Toast.LENGTH_SHORT,
+                                                    ).show()
+                                                },
+                                        ) {
+                                            Row(
+                                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                                                verticalAlignment = Alignment.CenterVertically,
+                                            ) {
+                                                Text(
+                                                    text = "JM${currentComic.albumId}",
+                                                    style = MaterialTheme.typography.labelMedium,
+                                                    fontWeight = FontWeight.SemiBold,
+                                                    color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                                )
+                                                Spacer(modifier = Modifier.width(4.dp))
+                                                Icon(
+                                                    imageVector = Icons.Default.ContentCopy,
+                                                    contentDescription = "复制JM号",
+                                                    modifier = Modifier.size(13.dp),
+                                                    tint = MaterialTheme.colorScheme.onSecondaryContainer,
+                                                )
+                                            }
+                                        }
+                                    }
+
+                                    Spacer(modifier = Modifier.height(6.dp))
+                                    FlowRow(
+                                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                                    ) {
+                                        Text(
+                                            text = "页数: $totalPages",
                                             style = MaterialTheme.typography.bodySmall,
                                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                                         )
+                                        Text(
+                                            text = "章节: ${chapters.size}",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        )
+                                        Text(
+                                            text = formatFileSize(totalSizeBytes),
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.primary,
+                                        )
+                                        if (currentComic.likes.isNotBlank()) {
+                                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                                Icon(
+                                                    imageVector = Icons.Filled.Favorite,
+                                                    contentDescription = null,
+                                                    tint = MaterialTheme.colorScheme.error.copy(alpha = 0.85f),
+                                                    modifier = Modifier.size(13.dp),
+                                                )
+                                                Spacer(modifier = Modifier.width(3.dp))
+                                                Text(
+                                                    text = currentComic.likes,
+                                                    style = MaterialTheme.typography.bodySmall,
+                                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                )
+                                            }
+                                        }
+                                        if (currentComic.views.isNotBlank()) {
+                                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                                Icon(
+                                                    imageVector = Icons.Filled.Visibility,
+                                                    contentDescription = null,
+                                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                    modifier = Modifier.size(13.dp),
+                                                )
+                                                Spacer(modifier = Modifier.width(3.dp))
+                                                Text(
+                                                    text = currentComic.views,
+                                                    style = MaterialTheme.typography.bodySmall,
+                                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                )
+                                            }
+                                        }
                                     }
-                                    Spacer(modifier = Modifier.height(6.dp))
+
+                                    if (currentComic.pubDate.isNotBlank() || currentComic.updateDate.isNotBlank()) {
+                                        Spacer(modifier = Modifier.height(4.dp))
+                                        val dateLine = buildList {
+                                            if (currentComic.pubDate.isNotBlank()) add("发布: ${currentComic.pubDate}")
+                                            if (currentComic.updateDate.isNotBlank() && currentComic.updateDate != currentComic.pubDate) {
+                                                add("更新: ${currentComic.updateDate}")
+                                            }
+                                        }.joinToString(" · ")
+                                        Text(
+                                            text = dateLine,
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        )
+                                    }
+                                }
+                            }
+
+                            // Clickable & long-press-copyable Tags row (matches online ComicDetailScreen)
+                            if (currentComic.tags.isNotEmpty()) {
+                                Spacer(modifier = Modifier.height(12.dp))
+                                OfflineTagRow(
+                                    tags = currentComic.tags,
+                                    onTagClick = onTagClick,
+                                )
+                            }
+
+                            // Selectable Description section (matches online ComicDetailScreen)
+                            if (currentComic.description.isNotBlank()) {
+                                Spacer(modifier = Modifier.height(12.dp))
+                                Text(
+                                    text = "简介",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    fontWeight = FontWeight.Bold,
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                )
+                                Spacer(modifier = Modifier.height(4.dp))
+                                SelectionContainer {
                                     Text(
-                                        text = "${chapters.size} 章 · $totalPages 页 · ${formatFileSize(totalSizeBytes)}",
-                                        style = MaterialTheme.typography.labelMedium,
-                                        color = MaterialTheme.colorScheme.primary,
+                                        text = currentComic.description,
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        color = MaterialTheme.colorScheme.onSurface,
                                     )
                                 }
                             }
@@ -417,9 +696,7 @@ fun OfflineDetailScreen(
                                     horizontalArrangement = Arrangement.spacedBy(10.dp),
                                 ) {
                                     Button(
-                                        onClick = {
-                                            onReadChapter(albumId, resumeEp.id, currentComic.episodes)
-                                        },
+                                        onClick = { openChapterForReading(currentComic, resumeEp) },
                                         modifier = Modifier.weight(1f),
                                         shape = RoundedCornerShape(12.dp),
                                     ) {
@@ -434,7 +711,7 @@ fun OfflineDetailScreen(
                                     OutlinedButton(
                                         onClick = {
                                             currentComic.episodes.firstOrNull()?.let { first ->
-                                                onReadChapter(albumId, first.id, currentComic.episodes)
+                                                openChapterForReading(currentComic, first)
                                             }
                                         },
                                         shape = RoundedCornerShape(12.dp),
@@ -446,7 +723,7 @@ fun OfflineDetailScreen(
                                 Button(
                                     onClick = {
                                         val first = currentComic.episodes.first()
-                                        onReadChapter(albumId, first.id, currentComic.episodes)
+                                        openChapterForReading(currentComic, first)
                                     },
                                     modifier = Modifier.fillMaxWidth(),
                                     shape = RoundedCornerShape(12.dp),
@@ -457,9 +734,26 @@ fun OfflineDetailScreen(
                                 }
                             }
 
+                            if (!isLocalImport && onOpenOnlineDetail != null) {
+                                Spacer(modifier = Modifier.height(8.dp))
+                                OutlinedButton(
+                                    onClick = { onOpenOnlineDetail(albumId) },
+                                    modifier = Modifier.fillMaxWidth(),
+                                    shape = RoundedCornerShape(12.dp),
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.OpenInNew,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(16.dp),
+                                    )
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text("查看在线详情 / 评论 / 补全章节")
+                                }
+                            }
+
                             Spacer(modifier = Modifier.height(12.dp))
                             Text(
-                                text = "已保存章节（点击选择单章阅读，长按多选导出/删除）",
+                                text = "已保存章节（点击直接离线阅读，长按多选导出/删除）",
                                 style = MaterialTheme.typography.labelMedium,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
@@ -486,7 +780,7 @@ fun OfflineDetailScreen(
                                         if (isMultiSelect) {
                                             selectedChapterIds = if (isSelected) selectedChapterIds - ep.id else selectedChapterIds + ep.id
                                         } else {
-                                            onReadChapter(albumId, ep.id, currentComic.episodes)
+                                            openChapterForReading(currentComic, ep)
                                         }
                                     },
                                     onLongClick = {
@@ -863,5 +1157,113 @@ fun ChapterConvertExportSheet(
                 Text("开始转换 / 导出 (${selectedIds.size} 章)")
             }
         }
+    }
+}
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun OfflineTagRow(
+    tags: List<String>,
+    onTagClick: (String) -> Unit,
+) {
+    val clipboard = LocalClipboardManager.current
+    val context = LocalContext.current
+    var longPressedTag by remember { mutableStateOf<String?>(null) }
+
+    LazyRow(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        items(tags, key = { "offline_tag_$it" }) { tag ->
+            Surface(
+                shape = RoundedCornerShape(16.dp),
+                color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                border = BorderStroke(0.5.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f)),
+                modifier = Modifier
+                    .clip(RoundedCornerShape(16.dp))
+                    .combinedClickable(
+                        onClick = { onTagClick(tag) },
+                        onLongClick = { longPressedTag = tag },
+                    ),
+            ) {
+                Text(
+                    text = "# $tag",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                )
+            }
+        }
+    }
+
+    val activeTag = longPressedTag
+    if (activeTag != null) {
+        AlertDialog(
+            onDismissRequest = { longPressedTag = null },
+            title = { Text("标签操作") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        text = "可长按下方文字自由划选，或直接点击快捷复制：",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Surface(
+                        shape = RoundedCornerShape(8.dp),
+                        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        SelectionContainer {
+                            Text(
+                                text = activeTag,
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.SemiBold,
+                                color = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                            )
+                        }
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedButton(
+                            onClick = {
+                                clipboard.setText(AnnotatedString("+$activeTag"))
+                                Toast.makeText(context, "已复制: +$activeTag", Toast.LENGTH_SHORT).show()
+                                longPressedTag = null
+                            },
+                            modifier = Modifier.weight(1f),
+                        ) {
+                            Text("复制 +标签")
+                        }
+                        OutlinedButton(
+                            onClick = {
+                                clipboard.setText(AnnotatedString("-$activeTag"))
+                                Toast.makeText(context, "已复制: -$activeTag", Toast.LENGTH_SHORT).show()
+                                longPressedTag = null
+                            },
+                            modifier = Modifier.weight(1f),
+                        ) {
+                            Text("复制 -排除")
+                        }
+                    }
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = {
+                    longPressedTag = null
+                    onTagClick(activeTag)
+                }) {
+                    Text("搜索该标签")
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    clipboard.setText(AnnotatedString(activeTag))
+                    Toast.makeText(context, "已复制标签: $activeTag", Toast.LENGTH_SHORT).show()
+                    longPressedTag = null
+                }) {
+                    Text("复制标签")
+                }
+            },
+        )
     }
 }

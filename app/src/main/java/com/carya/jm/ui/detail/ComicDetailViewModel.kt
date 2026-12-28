@@ -110,6 +110,25 @@ class ComicDetailViewModel(
         val cached = CacheManager.get().getCachedAlbumDetail(albumId)
         if (cached != null) {
             _state.value = _state.value.copy(detail = mergeDetail(_state.value.detail, cached))
+        } else {
+            val offline = DownloadManager.get().getComic(albumId)
+            if (offline != null) {
+                val fromOffline = ComicDetail(
+                    id = offline.albumId,
+                    title = offline.title,
+                    author = offline.author,
+                    description = offline.description,
+                    tags = offline.tags,
+                    pageCount = offline.totalImages,
+                    pubDate = offline.pubDate,
+                    updateDate = offline.updateDate,
+                    coverUrl = offline.coverUrl,
+                    episodes = offline.episodes,
+                    likes = offline.likes,
+                    views = offline.views,
+                )
+                _state.value = _state.value.copy(detail = mergeDetail(_state.value.detail, fromOffline))
+            }
         }
 
         // 收藏状态初始化：只看缓存，不做额外请求
@@ -277,6 +296,12 @@ class ComicDetailViewModel(
             episodes = selectedEpisodes,
             exportFormat = exportFormat,
             imageFormat = imageFormat,
+            description = detail.description,
+            tags = detail.tags,
+            pubDate = detail.pubDate,
+            updateDate = detail.updateDate,
+            likes = detail.likes,
+            views = detail.views,
         )
     }
 

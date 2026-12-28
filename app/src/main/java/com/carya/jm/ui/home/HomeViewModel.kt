@@ -13,6 +13,8 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import org.json.JSONObject
+import java.util.concurrent.atomic.AtomicLong
 
 /** Filter option for the home/category/search pages. */
 data class FilterOption(val key: String, val label: String)
@@ -101,6 +103,8 @@ data class HomeUiState(
     val isMultiTag: Boolean = false,
     val hasMore: Boolean = true,
     val hasSearched: Boolean = false,
+    val jumpVersion: Int = 0,
+    val jumpNotice: String? = null,
     val weeklyItems: List<ComicItem> = emptyList(),
     val weeklyTitle: String = "每周必看",
     val isWeeklyLoading: Boolean = false,
@@ -123,6 +127,17 @@ class HomeViewModel(
     private var query: ComicQuery = initialQuery
     private var loadJob: Job? = null
     private var loadMoreJob: Job? = null
+    private var loadPrevJob: Job? = null
+    private val requestSeq = AtomicLong(0L)
+
+    /** Short-lived in-memory LRU page cache (max 20 pages, 5 min TTL) for instant back-and-forth page jumps. */
+    private val pageCacheLock = Any()
+    private val pageCache = object : LinkedHashMap<String, Pair<Long, JSONObject>>(24, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Pair<Long, JSONObject>>?): Boolean {
+            return size > 20
+        }
+    }
+    private val pageCacheTtlMs = 5L * 60L * 1000L
 
     private val _state = MutableStateFlow(
         HomeUiState(
@@ -175,42 +190,87 @@ class HomeViewModel(
         }
     }
 
+    private fun buildPageCacheKey(
+        page: Int,
+        time: String,
+        category: String,
+        subCategory: String,
+        orderBy: String,
+    ): String = "${query.kind}|${query.query}|${query.mainTag}|$category|$subCategory|$orderBy|$time|$page"
+
+    private fun getCachedPageResult(key: String): JSONObject? = synchronized(pageCacheLock) {
+        val entry = pageCache[key] ?: return null
+        if (System.currentTimeMillis() - entry.first > pageCacheTtlMs) {
+            pageCache.remove(key)
+            return null
+        }
+        entry.second
+    }
+
+    private fun putCachedPageResult(key: String, json: JSONObject) = synchronized(pageCacheLock) {
+        pageCache[key] = System.currentTimeMillis() to json
+    }
+
+    private fun clearPageCache() = synchronized(pageCacheLock) {
+        pageCache.clear()
+    }
+
+    fun clearJumpNotice() {
+        if (_state.value.jumpNotice != null) {
+            _state.value = _state.value.copy(jumpNotice = null)
+        }
+    }
+
     private suspend fun fetchPage(
         page: Int,
         time: String,
         category: String,
         subCategory: String,
         orderBy: String,
-    ) = withContext(Dispatchers.IO) {
-        if (query.kind == "search" && query.query.isNotBlank()) {
-            python.search(
-                query = query.query,
-                page = page,
-                orderBy = orderBy,
-                time = time,
-                category = category,
-                mainTag = query.mainTag,
-            )
-        } else {
-            python.categoriesFilter(
-                page = page,
-                time = time,
-                category = category,
-                orderBy = orderBy,
-                subCategory = subCategory,
-            )
+        bypassCache: Boolean = false,
+    ): JSONObject {
+        val cacheKey = buildPageCacheKey(page, time, category, subCategory, orderBy)
+        if (!bypassCache) {
+            getCachedPageResult(cacheKey)?.let { return it }
         }
+        val result = withContext(Dispatchers.IO) {
+            if (query.kind == "search" && query.query.isNotBlank()) {
+                python.search(
+                    query = query.query,
+                    page = page,
+                    orderBy = orderBy,
+                    time = time,
+                    category = category,
+                    mainTag = query.mainTag,
+                )
+            } else {
+                python.categoriesFilter(
+                    page = page,
+                    time = time,
+                    category = category,
+                    orderBy = orderBy,
+                    subCategory = subCategory,
+                )
+            }
+        }
+        if (result.optBoolean("ok", false)) {
+            putCachedPageResult(cacheKey, result)
+        }
+        return result
     }
 
-    fun loadComics(targetPage: Int = 1) {
+    fun loadComics(targetPage: Int = 1, bypassCache: Boolean = false) {
         val safePage = targetPage.coerceAtLeast(1)
         loadJob?.cancel()
         loadMoreJob?.cancel()
+        loadPrevJob?.cancel()
+        val seq = requestSeq.incrementAndGet()
         _state.value = _state.value.copy(
             isLoading = true,
             isLoadingMore = false,
             isLoadingPrev = false,
             error = null,
+            jumpNotice = null,
             items = emptyList(),
             startPage = safePage,
             page = safePage,
@@ -220,27 +280,37 @@ class HomeViewModel(
         loadJob = viewModelScope.launch {
             try {
                 val s = _state.value
-                val result = fetchPage(safePage, s.time, s.category, s.subCategory, s.orderBy)
+                val result = fetchPage(safePage, s.time, s.category, s.subCategory, s.orderBy, bypassCache = bypassCache)
+                if (requestSeq.get() != seq) return@launch
                 if (result.optBoolean("ok", false)) {
                     val items = parseComicItems(result).distinctBy { it.id }
                     val rawCount = result.optInt("raw_count", items.size)
                     val isSingle = result.optBoolean("single", false)
                     val isMultiTag = result.optBoolean("multi_tag", false)
                     val totalMatched = result.optInt("total", 0)
-                    if (safePage == 1 && useCache && query.kind == "filter" && s.subCategory.isEmpty()) {
+                    val clampedPage = result.optInt("clamped_page", 0)
+                    val actualPage = if (clampedPage > 0) clampedPage else safePage
+                    val notice = if (clampedPage > 0 && clampedPage != safePage) {
+                        "共 $clampedPage 页，已自动跳转至第 $clampedPage 页"
+                    } else {
+                        null
+                    }
+                    if (actualPage == 1 && useCache && query.kind == "filter" && s.subCategory.isEmpty()) {
                         CacheManager.get().cacheHomeComics(items, s.time, s.category, s.orderBy)
                     }
                     _state.value = _state.value.copy(
                         items = items,
                         isLoading = false,
-                        startPage = safePage,
-                        page = safePage,
+                        startPage = actualPage,
+                        page = actualPage,
                         totalCount = totalMatched,
                         isMultiTag = isMultiTag,
-                        hasMore = !isSingle && if (isMultiTag) {
-                            items.size >= 24 || (safePage * 24) < totalMatched
+                        jumpVersion = _state.value.jumpVersion + 1,
+                        jumpNotice = notice,
+                        hasMore = !isSingle && items.isNotEmpty() && if (isMultiTag) {
+                            items.size >= 24 || (actualPage * 24) < totalMatched
                         } else {
-                            items.isNotEmpty() || rawCount > 0
+                            rawCount > 0
                         },
                     )
                 } else {
@@ -252,6 +322,7 @@ class HomeViewModel(
             } catch (e: kotlinx.coroutines.CancellationException) {
                 throw e
             } catch (e: Exception) {
+                if (requestSeq.get() != seq) return@launch
                 _state.value = _state.value.copy(
                     isLoading = false,
                     error = e.message ?: "网络错误",
@@ -262,7 +333,7 @@ class HomeViewModel(
 
     /** EhViewer-style direct jump to any 1-based page number. */
     fun jumpToPage(targetPage: Int) {
-        loadComics(targetPage.coerceAtLeast(1))
+        loadComics(targetPage.coerceAtLeast(1), bypassCache = false)
     }
 
     /** When user jumped to page > 1, allow prepending the preceding page smoothly. */
@@ -270,8 +341,10 @@ class HomeViewModel(
         val current = _state.value
         if (current.startPage <= 1 || current.isLoading || current.isLoadingPrev) return
         val prevPage = current.startPage - 1
+        val seq = requestSeq.get()
         _state.value = current.copy(isLoadingPrev = true)
-        viewModelScope.launch {
+        loadPrevJob?.cancel()
+        loadPrevJob = viewModelScope.launch {
             try {
                 val result = fetchPage(
                     prevPage,
@@ -280,12 +353,14 @@ class HomeViewModel(
                     current.subCategory,
                     current.orderBy,
                 )
+                if (requestSeq.get() != seq) return@launch
                 if (result.optBoolean("ok", false)) {
-                    val existingIds = current.items.map { it.id }.toSet()
+                    val latest = _state.value
+                    val existingIds = latest.items.map { it.id }.toSet()
                     val parsed = parseComicItems(result).distinctBy { it.id }
                     val newItems = parsed.filter { it.id !in existingIds }
-                    _state.value = _state.value.copy(
-                        items = newItems + current.items,
+                    _state.value = latest.copy(
+                        items = newItems + latest.items,
                         startPage = prevPage,
                         isLoadingPrev = false,
                     )
@@ -295,7 +370,9 @@ class HomeViewModel(
             } catch (e: kotlinx.coroutines.CancellationException) {
                 throw e
             } catch (_: Exception) {
-                _state.value = _state.value.copy(isLoadingPrev = false)
+                if (requestSeq.get() == seq) {
+                    _state.value = _state.value.copy(isLoadingPrev = false)
+                }
             }
         }
     }
@@ -303,6 +380,7 @@ class HomeViewModel(
     fun loadMore() {
         val current = _state.value
         if (current.isLoadingMore || !current.hasMore || current.isLoading) return
+        val seq = requestSeq.get()
 
         _state.value = current.copy(isLoadingMore = true)
 
@@ -316,21 +394,30 @@ class HomeViewModel(
                     current.subCategory,
                     current.orderBy,
                 )
+                if (requestSeq.get() != seq) return@launch
                 if (result.optBoolean("ok", false)) {
-                    val existingIds = current.items.map { it.id }.toSet()
+                    val latest = _state.value
+                    val clampedPage = result.optInt("clamped_page", 0)
+                    if (clampedPage > 0 && clampedPage <= latest.page) {
+                        _state.value = latest.copy(isLoadingMore = false, hasMore = false)
+                        return@launch
+                    }
+                    val existingIds = latest.items.map { it.id }.toSet()
                     val parsed = parseComicItems(result).distinctBy { it.id }
                     val rawCount = result.optInt("raw_count", parsed.size)
                     val newItems = parsed.filter { it.id !in existingIds }
                     val isSingle = result.optBoolean("single", false)
                     val isMultiTag = result.optBoolean("multi_tag", false)
-                    _state.value = _state.value.copy(
-                        items = current.items + newItems,
+                    val totalMatched = result.optInt("total", latest.totalCount)
+                    _state.value = latest.copy(
+                        items = latest.items + newItems,
                         page = nextPage,
+                        totalCount = maxOf(latest.totalCount, totalMatched),
                         isLoadingMore = false,
                         hasMore = !isSingle && if (isMultiTag) {
                             newItems.size >= 24
                         } else {
-                            newItems.isNotEmpty() || (rawCount > 0 && current.category != "0")
+                            newItems.isNotEmpty() || (rawCount > 0 && latest.category != "0")
                         },
                     )
                 } else {
@@ -342,13 +429,16 @@ class HomeViewModel(
             } catch (e: kotlinx.coroutines.CancellationException) {
                 throw e
             } catch (_: Exception) {
-                _state.value = _state.value.copy(isLoadingMore = false)
+                if (requestSeq.get() == seq) {
+                    _state.value = _state.value.copy(isLoadingMore = false)
+                }
             }
         }
     }
 
     fun refresh() {
-        loadComics()
+        clearPageCache()
+        loadComics(targetPage = 1, bypassCache = true)
     }
 
     /** Load 'Must-Watch of the Week' (每周必看) list for Search/Discovery. */

@@ -317,6 +317,15 @@ fun AppNavigation() {
                     ReaderNav.pendingEpisodes = episodes
                     navController.navigate(Routes.reader(aid, photoId))
                 },
+                onTagClick = { tag ->
+                    navController.navigate(Routes.search(tag, 3))
+                },
+                onAuthorClick = { author ->
+                    navController.navigate(Routes.search(author, 2))
+                },
+                onOpenOnlineDetail = { aid ->
+                    navController.navigate(Routes.detail(aid))
+                },
             )
         }
         composable(Routes.SETTINGS) {

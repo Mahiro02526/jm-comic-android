@@ -11,6 +11,7 @@ import android.os.Build
 import android.os.IBinder
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
+import com.carya.jm.data.cache.CacheManager
 import com.carya.jm.data.model.Episode
 import com.carya.jm.data.network.NetworkManager
 import com.carya.jm.data.python.PythonService
@@ -89,6 +90,12 @@ class DownloadService : Service() {
                     ?: AppSettings.defaultDownloadImageFormat
                 val imageQuality = intent.getIntExtra(EXTRA_IMAGE_QUALITY, AppSettings.downloadImageQuality)
                 val exportPerChapter = intent.getBooleanExtra(EXTRA_EXPORT_PER_CHAPTER, AppSettings.exportPerChapter)
+                val description = intent.getStringExtra(EXTRA_DESCRIPTION) ?: ""
+                val tagsJson = intent.getStringExtra(EXTRA_TAGS) ?: "[]"
+                val pubDate = intent.getStringExtra(EXTRA_PUB_DATE) ?: ""
+                val updateDate = intent.getStringExtra(EXTRA_UPDATE_DATE) ?: ""
+                val likes = intent.getStringExtra(EXTRA_LIKES) ?: ""
+                val views = intent.getStringExtra(EXTRA_VIEWS) ?: ""
 
                 if (jobs.containsKey(albumId)) return START_NOT_STICKY
 
@@ -131,6 +138,12 @@ class DownloadService : Service() {
                                 imageFormat = imageFormat,
                                 imageQuality = imageQuality,
                                 exportPerChapter = exportPerChapter,
+                                description = description,
+                                tagsJson = tagsJson,
+                                pubDate = pubDate,
+                                updateDate = updateDate,
+                                likes = likes,
+                                views = views,
                             )
                         } finally {
                             runningCount.decrementAndGet()
@@ -159,8 +172,10 @@ class DownloadService : Service() {
 
     private fun cancelAlbum(albumId: String) {
         jobs.remove(albumId)?.cancel()
-        progressMap.remove(albumId)
-        publishMap()
+        synchronized(progressLock) {
+            progressMap.remove(albumId)
+            publishMap()
+        }
         notificationManager.cancel(notificationId(albumId))
     }
 
@@ -176,8 +191,10 @@ class DownloadService : Service() {
     private fun scheduleFinish(albumId: String) {
         scope.launch {
             delay(FINISH_RETAIN_MS)
-            progressMap.remove(albumId)
-            publishMap()
+            synchronized(progressLock) {
+                progressMap.remove(albumId)
+                publishMap()
+            }
             notificationManager.cancel(notificationId(albumId))
             jobs.remove(albumId)
             maybeStopSelf()
@@ -222,6 +239,12 @@ class DownloadService : Service() {
         imageFormat: String,
         imageQuality: Int,
         exportPerChapter: Boolean,
+        description: String = "",
+        tagsJson: String = "[]",
+        pubDate: String = "",
+        updateDate: String = "",
+        likes: String = "",
+        views: String = "",
     ) {
         val episodes = parseEpisodes(JSONArray(episodesJson))
         if (episodes.isEmpty()) {
@@ -395,15 +418,29 @@ class DownloadService : Service() {
             )
         }
 
+        val parsedTags = try {
+            val arr = JSONArray(tagsJson)
+            (0 until arr.length()).mapNotNull { arr.optString(it).trim().takeIf { t -> t.isNotEmpty() } }
+        } catch (_: Exception) {
+            emptyList()
+        }
+        val cachedDetail = try { CacheManager.get().getCachedAlbumDetail(albumId) } catch (_: Exception) { null }
+
         DownloadManager.get().addDownload(
             DownloadedComic(
                 albumId = albumId,
                 title = title,
-                author = author,
-                coverUrl = coverUrl,
+                author = author.ifBlank { cachedDetail?.author.orEmpty() },
+                coverUrl = coverUrl.ifBlank { cachedDetail?.coverUrl.orEmpty() },
                 episodes = episodes,
                 downloadDate = System.currentTimeMillis(),
                 totalImages = totalProcessed,
+                description = description.ifBlank { cachedDetail?.description.orEmpty() },
+                tags = if (parsedTags.isNotEmpty()) parsedTags else (cachedDetail?.tags ?: emptyList()),
+                pubDate = pubDate.ifBlank { cachedDetail?.pubDate.orEmpty() },
+                updateDate = updateDate.ifBlank { cachedDetail?.updateDate.orEmpty() },
+                likes = likes.ifBlank { cachedDetail?.likes.orEmpty() },
+                views = views.ifBlank { cachedDetail?.views.orEmpty() },
             )
         )
 
@@ -729,6 +766,12 @@ class DownloadService : Service() {
         const val EXTRA_IMAGE_FORMAT = "imageFormat"
         const val EXTRA_IMAGE_QUALITY = "imageQuality"
         const val EXTRA_EXPORT_PER_CHAPTER = "exportPerChapter"
+        const val EXTRA_DESCRIPTION = "description"
+        const val EXTRA_TAGS = "tags"
+        const val EXTRA_PUB_DATE = "pubDate"
+        const val EXTRA_UPDATE_DATE = "updateDate"
+        const val EXTRA_LIKES = "likes"
+        const val EXTRA_VIEWS = "views"
 
         const val EXPORT_NONE = ComicExporter.EXPORT_NONE
         const val EXPORT_CBZ = ComicExporter.EXPORT_CBZ
@@ -753,6 +796,12 @@ class DownloadService : Service() {
             imageFormat: String = AppSettings.defaultDownloadImageFormat,
             imageQuality: Int = AppSettings.downloadImageQuality,
             exportPerChapter: Boolean = AppSettings.exportPerChapter,
+            description: String = "",
+            tags: List<String> = emptyList(),
+            pubDate: String = "",
+            updateDate: String = "",
+            likes: String = "",
+            views: String = "",
         ) {
             val episodesJson = JSONArray().apply {
                 episodes.forEach { ep ->
@@ -763,6 +812,7 @@ class DownloadService : Service() {
                     })
                 }
             }.toString()
+            val tagsJson = JSONArray().apply { tags.forEach { put(it) } }.toString()
 
             val intent = Intent(context, DownloadService::class.java).apply {
                 action = ACTION_START
@@ -775,6 +825,12 @@ class DownloadService : Service() {
                 putExtra(EXTRA_IMAGE_FORMAT, imageFormat)
                 putExtra(EXTRA_IMAGE_QUALITY, imageQuality)
                 putExtra(EXTRA_EXPORT_PER_CHAPTER, exportPerChapter)
+                putExtra(EXTRA_DESCRIPTION, description)
+                putExtra(EXTRA_TAGS, tagsJson)
+                putExtra(EXTRA_PUB_DATE, pubDate)
+                putExtra(EXTRA_UPDATE_DATE, updateDate)
+                putExtra(EXTRA_LIKES, likes)
+                putExtra(EXTRA_VIEWS, views)
             }
             ContextCompat.startForegroundService(context, intent)
         }

@@ -69,6 +69,7 @@ data class ReaderUiState(
     val error: String? = null,
     val initialPageIndex: Int = 0,
     val chapterLoadNonce: Int = 0,
+    val isOfflineChapter: Boolean = false,
 )
 
 /** Mihon-style lazy local page providers (never block the main thread). */
@@ -247,6 +248,7 @@ class ReaderViewModel(
             error = null,
             currentEpisodeId = newPhotoId,
             images = emptyList(),
+            isOfflineChapter = false,
         )
 
         chapterLoadJob = viewModelScope.launch {
@@ -305,13 +307,18 @@ class ReaderViewModel(
      * - 普通图片目录：自然排序文件列表，仅探测首张图片头尺寸，瞬时展示（若开启白边裁切则异步懒裁切）。
      */
     private suspend fun tryLoadOfflineAsync(newPhotoId: String, savedPage: Int): Boolean {
-        val offlineChapterDir = withContext(Dispatchers.IO) {
-            if (!DownloadManager.get().isDownloaded(albumId)) return@withContext null
-            val dir = File(getApplication<Application>().filesDir, "offline_comics/$albumId/$newPhotoId")
-            if (dir.isDirectory) dir else null
+        val offlineLookup = withContext(Dispatchers.IO) {
+            val dir = DownloadManager.get().findOfflineChapterDir(albumId, newPhotoId)
+                ?: return@withContext null
+            val fallbackTitle = DownloadManager.get().getComic(albumId)?.let { comic ->
+                comic.episodes.find { it.id == newPhotoId }?.title?.ifBlank { comic.title } ?: comic.title
+            } ?: ""
+            dir to fallbackTitle
         } ?: return false
 
-        val episodeTitle = _state.value.episodes.find { it.id == newPhotoId }?.title ?: ""
+        val (offlineChapterDir, offlineFallbackTitle) = offlineLookup
+        val episodeTitle = _state.value.episodes.find { it.id == newPhotoId }?.title?.ifBlank { offlineFallbackTitle }
+            ?: offlineFallbackTitle
         val crop = AppSettings.readerCropMargins
 
         // Case A: Lazy CBZ/ZIP Archive Chapter
@@ -364,6 +371,7 @@ class ReaderViewModel(
                 currentEpisodeId = newPhotoId,
                 initialPageIndex = clampedPage,
                 chapterLoadNonce = _state.value.chapterLoadNonce + 1,
+                isOfflineChapter = true,
             )
             if (pendingIndices.isNotEmpty()) {
                 startLocalLazyLoader(newPhotoId, source)
@@ -419,6 +427,7 @@ class ReaderViewModel(
                 currentEpisodeId = newPhotoId,
                 initialPageIndex = clampedPage,
                 chapterLoadNonce = _state.value.chapterLoadNonce + 1,
+                isOfflineChapter = true,
             )
             if (pendingIndices.isNotEmpty()) {
                 startLocalLazyLoader(newPhotoId, source)
@@ -463,6 +472,7 @@ class ReaderViewModel(
                 currentEpisodeId = newPhotoId,
                 initialPageIndex = clampedPage,
                 chapterLoadNonce = _state.value.chapterLoadNonce + 1,
+                isOfflineChapter = true,
             )
             return true
         } else {
@@ -498,6 +508,7 @@ class ReaderViewModel(
                 currentEpisodeId = newPhotoId,
                 initialPageIndex = clampedPage,
                 chapterLoadNonce = _state.value.chapterLoadNonce + 1,
+                isOfflineChapter = true,
             )
             if (pendingIndices.isNotEmpty()) {
                 startLocalLazyLoader(newPhotoId, source)
@@ -678,12 +689,7 @@ class ReaderViewModel(
 
         val (imageStates, pending) = withContext(Dispatchers.IO) {
             val decodedDir = decodedChapterDir(newPhotoId)
-            val isDownloaded = DownloadManager.get().isDownloaded(albumId)
-            val offlineDir = if (isDownloaded) {
-                File(getApplication<Application>().filesDir, "offline_comics/$albumId/$newPhotoId")
-            } else {
-                null
-            }
+            val offlineDir = DownloadManager.get().findOfflineChapterDir(albumId, newPhotoId)
 
             val states = ArrayList<ReaderImageState>(info.images.size)
             val pend = ArrayList<Int>()
@@ -719,6 +725,7 @@ class ReaderViewModel(
             currentEpisodeId = newPhotoId,
             initialPageIndex = clampedPage,
             chapterLoadNonce = if (bumpNonce) _state.value.chapterLoadNonce + 1 else _state.value.chapterLoadNonce,
+            isOfflineChapter = false,
         )
 
         if (pendingIndices.isNotEmpty()) {
@@ -745,11 +752,13 @@ class ReaderViewModel(
         val idx = episodes.indexOfFirst { it.id == currentPhotoId }
         if (idx < 0) return
         val next = episodes.getOrNull(idx + 1) ?: return
-        if (DownloadManager.get().isDownloaded(albumId)) return
         if (!preloadedChapters.add(next.id)) return
 
         viewModelScope.launch(Dispatchers.IO) {
             try {
+                // Skip network preload entirely if the next chapter is already downloaded locally
+                if (DownloadManager.get().isChapterDownloaded(albumId, next.id)) return@launch
+
                 val cachedPair = CacheManager.get().getCachedPhotoInfoWithFreshness(next.id)
                 val info = if (cachedPair != null && cachedPair.second) {
                     parsePhotoInfo(JSONObject(cachedPair.first))
@@ -1050,22 +1059,33 @@ class ReaderViewModel(
     }
 
     private fun loadEpisodes() {
-        if (albumId.startsWith("local_")) {
-            viewModelScope.launch(Dispatchers.IO) {
-                val comic = DownloadManager.get().getComic(albumId)
-                if (comic != null) {
-                    _state.value = _state.value.copy(episodes = comic.episodes)
+        viewModelScope.launch {
+            // 1. Local-first: check cached full album detail & offline downloads before touching network
+            val localEpisodes = withContext(Dispatchers.IO) {
+                val cachedEps = CacheManager.get().getCachedAlbumDetail(albumId)?.episodes.orEmpty()
+                val offlineEps = DownloadManager.get().getComic(albumId)?.episodes.orEmpty()
+                when {
+                    cachedEps.size >= offlineEps.size && cachedEps.isNotEmpty() -> cachedEps
+                    offlineEps.isNotEmpty() -> offlineEps
+                    else -> emptyList()
                 }
             }
-            return
-        }
-        viewModelScope.launch {
+            if (localEpisodes.isNotEmpty()) {
+                _state.value = _state.value.copy(episodes = localEpisodes)
+                return@launch
+            }
+            if (albumId.startsWith("local_")) return@launch
+
+            // 2. Fallback to online API only when neither DownloadManager nor CacheManager has episodes
             try {
                 val result = withContext(Dispatchers.IO) {
                     python.getAlbumDetail(albumId)
                 }
                 val detail = parseComicDetail(result)
                 if (detail != null) {
+                    withContext(Dispatchers.IO) {
+                        CacheManager.get().cacheAlbumDetail(detail)
+                    }
                     _state.value = _state.value.copy(episodes = detail.episodes)
                 }
             } catch (_: Exception) {

@@ -50,6 +50,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
@@ -138,9 +139,40 @@ fun CategoryScreen(
     var randomLoading by remember { mutableStateOf(false) }
     var randomError by remember { mutableStateOf<String?>(null) }
 
-    LaunchedEffect(state.page) {
-        if (state.page > 1) {
-            AppSettings.lastCategoryPage = state.page
+    val headerCount = remember(state.category, state.isSearchQuery, state.startPage) {
+        val prevBanner = if (state.startPage > 1) 1 else 0
+        (if (state.category != "0" && !state.isSearchQuery) 5 else 4) + prevBanner
+    }
+
+    val visiblePage by remember(state.startPage, state.page, state.isMultiTag, headerCount) {
+        derivedStateOf {
+            if (state.page <= state.startPage) {
+                state.startPage
+            } else {
+                val perPage = if (state.isMultiTag) 24 else 80
+                val itemIdx = (gridState.firstVisibleItemIndex - headerCount).coerceAtLeast(0)
+                (state.startPage + itemIdx / perPage).coerceIn(state.startPage, state.page)
+            }
+        }
+    }
+
+    LaunchedEffect(visiblePage) {
+        if (visiblePage > 1) {
+            AppSettings.lastCategoryPage = visiblePage
+        }
+    }
+
+    LaunchedEffect(state.jumpVersion) {
+        if (state.jumpVersion > 0) {
+            gridState.scrollToItem(0)
+        }
+    }
+
+    LaunchedEffect(state.jumpNotice) {
+        val notice = state.jumpNotice
+        if (!notice.isNullOrBlank()) {
+            Toast.makeText(context, notice, Toast.LENGTH_SHORT).show()
+            vm.clearJumpNotice()
         }
     }
 
@@ -176,10 +208,6 @@ fun CategoryScreen(
         }
     }
 
-    val headerCount = remember(state.category, state.isSearchQuery, state.startPage) {
-        val prevBanner = if (state.startPage > 1) 1 else 0
-        (if (state.category != "0" && !state.isSearchQuery) 5 else 4) + prevBanner
-    }
     val coverUrls = remember(state.items) { state.items.map { it.coverUrl } }
     PreloadCovers(
         gridState = gridState,
@@ -188,14 +216,17 @@ fun CategoryScreen(
         columns = gridColumns,
     )
 
-    val shouldLoadMore by remember {
+    val shouldLoadMore by remember(headerCount) {
         derivedStateOf {
-            if (state.items.isEmpty() || state.isLoading || state.isLoadingMore || !state.hasMore) {
+            if (state.items.size < 8 || state.isLoading || state.isLoadingMore || !state.hasMore) {
                 false
             } else {
                 val layoutInfo = gridState.layoutInfo
-                val lastVisible = layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0
-                lastVisible >= layoutInfo.totalItemsCount - 8
+                val lastVisible = layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: -1
+                val totalItems = layoutInfo.totalItemsCount
+                totalItems > headerCount &&
+                    lastVisible >= headerCount &&
+                    lastVisible >= totalItems - 6
             }
         }
     }
@@ -560,25 +591,48 @@ fun CategoryScreen(
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                         Spacer(modifier = Modifier.height(12.dp))
-                        Button(onClick = { vm.loadComics() }) {
-                            Text("重试")
+                        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                            Button(onClick = { vm.loadComics(state.startPage, bypassCache = true) }) {
+                                Text("重试")
+                            }
+                            if (state.startPage > 1) {
+                                OutlinedButton(onClick = { vm.jumpToPage(1) }) {
+                                    Text("回到第 1 页")
+                                }
+                            }
                         }
                     }
                 }
             } else if (!state.isLoading && state.items.isEmpty()) {
                 item(span = { GridItemSpan(maxLineSpan) }) {
-                    Box(
+                    Column(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .height(200.dp),
-                        contentAlignment = Alignment.Center,
+                            .height(220.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.Center,
                     ) {
                         Text(
-                            text = "该筛选条件下暂无漫画，请尝试调整分类或日期筛选",
+                            text = if (state.startPage > 1) {
+                                "第 ${state.startPage} 页没有更多内容"
+                            } else {
+                                "该筛选条件下暂无漫画，请尝试调整分类或日期筛选"
+                            },
                             style = MaterialTheme.typography.bodyMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             textAlign = TextAlign.Center,
                         )
+                        if (state.startPage > 1) {
+                            Spacer(modifier = Modifier.height(12.dp))
+                            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                Button(onClick = { vm.jumpToPage(1) }) {
+                                    Text("回到第 1 页")
+                                }
+                                OutlinedButton(onClick = { showPageJumpDialog = true }) {
+                                    Text("重新跳转")
+                                }
+                            }
+                        }
                     }
                 }
             } else {
@@ -634,13 +688,13 @@ fun CategoryScreen(
                 horizontalAlignment = Alignment.End,
                 verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
-                if (!state.isLoading && state.items.isNotEmpty()) {
-                    PageJumpPill(
-                        startPage = state.startPage,
-                        currentPage = state.page,
-                        onClick = { showPageJumpDialog = true },
-                    )
-                }
+                PageJumpPill(
+                    startPage = state.startPage,
+                    currentPage = state.page,
+                    visiblePage = visiblePage,
+                    isLoading = state.isLoading,
+                    onClick = { showPageJumpDialog = true },
+                )
                 BackToTopButton(
                     visible = showBackToTop,
                     onClick = { scope.launch { gridState.animateScrollToItem(0) } },
@@ -653,11 +707,11 @@ fun CategoryScreen(
         PageJumpDialog(
             startPage = state.startPage,
             currentPage = state.page,
+            visiblePage = visiblePage,
             estimatedTotalPages = state.estimatedTotalPages,
             lastSavedPage = AppSettings.lastCategoryPage,
             onJump = { target ->
                 vm.jumpToPage(target)
-                scope.launch { gridState.scrollToItem(0) }
             },
             onDismiss = { showPageJumpDialog = false },
         )

@@ -2,6 +2,7 @@ package com.carya.jm.data.download
 
 import android.content.Context
 import android.provider.MediaStore
+import com.carya.jm.data.model.ComicDetail
 import com.carya.jm.data.model.Episode
 import com.carya.jm.ui.reader.ImageDescrambler
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -19,6 +20,12 @@ data class DownloadedComic(
     val episodes: List<Episode>,
     val downloadDate: Long,
     val totalImages: Int,
+    val description: String = "",
+    val tags: List<String> = emptyList(),
+    val pubDate: String = "",
+    val updateDate: String = "",
+    val likes: String = "",
+    val views: String = "",
 )
 
 data class DownloadProgress(
@@ -172,13 +179,40 @@ class DownloadManager private constructor(private val context: Context) {
             val dir = File(File(context.filesDir, "offline_comics"), sanitizeId(albumId))
             if (dir.isDirectory) {
                 dir.listFiles()?.forEach { sub ->
-                    if (chapterHasContent(sub)) result.add(sub.name)
+                    if (sub.name != "_archives" && chapterHasContent(sub)) result.add(sub.name)
                 }
             }
         } catch (_: Exception) {
         }
         return result
     }
+
+    /**
+     * 快速定位本地已下载章节目录（不依赖 metadata 缓存、绝不发起任何网络请求）：
+     * 优先匹配 `offline_comics/{albumId}/{photoId}`，单章节本子同时兼容 `offline_comics/{photoId}/{photoId}`。
+     */
+    fun findOfflineChapterDir(albumId: String, photoId: String): File? {
+        val root = File(context.filesDir, "offline_comics")
+        if (!root.isDirectory) return null
+        val safePhoto = try { sanitizeId(photoId) } catch (_: Exception) { return null }
+        val candidates = buildList {
+            try {
+                add(File(File(root, sanitizeId(albumId)), safePhoto))
+            } catch (_: Exception) {
+            }
+            if (albumId != photoId) {
+                add(File(File(root, safePhoto), safePhoto))
+            }
+        }
+        for (dir in candidates) {
+            if (chapterHasContent(dir)) return dir
+        }
+        return null
+    }
+
+    /** 检查指定章节是否已有可用本地离线内容。 */
+    fun isChapterDownloaded(albumId: String, photoId: String): Boolean =
+        findOfflineChapterDir(albumId, photoId) != null
 
     /** 统计该漫画当前已下载的离线总页数。 */
     fun countOfflineImages(albumId: String): Int {
@@ -249,10 +283,41 @@ class DownloadManager private constructor(private val context: Context) {
             val merged = comic.copy(
                 episodes = mergedEpisodes,
                 totalImages = actualCount,
+                title = comic.title.ifBlank { prev?.title.orEmpty() },
+                author = comic.author.ifBlank { prev?.author.orEmpty() },
                 coverUrl = comic.coverUrl.ifBlank { prev?.coverUrl.orEmpty() },
+                description = comic.description.ifBlank { prev?.description.orEmpty() },
+                tags = if (comic.tags.isNotEmpty()) comic.tags else (prev?.tags ?: emptyList()),
+                pubDate = comic.pubDate.ifBlank { prev?.pubDate.orEmpty() },
+                updateDate = comic.updateDate.ifBlank { prev?.updateDate.orEmpty() },
+                likes = comic.likes.ifBlank { prev?.likes.orEmpty() },
+                views = comic.views.ifBlank { prev?.views.orEmpty() },
             )
             val list = existingList.filter { it.albumId != comic.albumId }.toMutableList()
             list.add(0, merged)
+            saveDownloadsLocked(list)
+            _downloadsVersion.value += 1
+        }
+    }
+
+    /** 补全或刷新已下载漫画的详细元数据（标签/简介/日期/点赞/浏览量等），并持久化到磁盘。 */
+    fun updateComicMetadata(albumId: String, detail: ComicDetail) {
+        synchronized(lock) {
+            val existingList = getDownloads()
+            val prev = existingList.find { it.albumId == albumId } ?: return
+            val updated = prev.copy(
+                title = detail.title.ifBlank { prev.title },
+                author = detail.author.ifBlank { prev.author },
+                coverUrl = prev.coverUrl.ifBlank { detail.coverUrl },
+                description = detail.description.ifBlank { prev.description },
+                tags = if (detail.tags.isNotEmpty()) detail.tags else prev.tags,
+                pubDate = detail.pubDate.ifBlank { prev.pubDate },
+                updateDate = detail.updateDate.ifBlank { prev.updateDate },
+                likes = detail.likes.ifBlank { prev.likes },
+                views = detail.views.ifBlank { prev.views },
+            )
+            if (updated == prev) return
+            val list = existingList.map { if (it.albumId == albumId) updated else it }
             saveDownloadsLocked(list)
             _downloadsVersion.value += 1
         }
@@ -382,6 +447,13 @@ class DownloadManager private constructor(private val context: Context) {
                     }
                 } else emptyList()
 
+                val tagArr = json.optJSONArray("tags")
+                val tags = if (tagArr != null) {
+                    (0 until tagArr.length()).mapNotNull { j ->
+                        tagArr.optString(j).trim().takeIf { it.isNotEmpty() }
+                    }
+                } else emptyList()
+
                 DownloadedComic(
                     albumId = aid,
                     title = json.optString("title"),
@@ -390,6 +462,12 @@ class DownloadManager private constructor(private val context: Context) {
                     episodes = episodes,
                     downloadDate = json.optLong("downloadDate"),
                     totalImages = json.optInt("totalImages"),
+                    description = json.optString("description"),
+                    tags = tags,
+                    pubDate = json.optString("pubDate"),
+                    updateDate = json.optString("updateDate"),
+                    likes = json.optString("likes"),
+                    views = json.optString("views"),
                 )
             }
         } catch (_: Exception) {
@@ -449,6 +527,12 @@ class DownloadManager private constructor(private val context: Context) {
                     episodes = recoveredEpisodes,
                     downloadDate = sidecar?.downloadDate?.takeIf { it > 0L } ?: albumDir.lastModified(),
                     totalImages = totalImgs,
+                    description = sidecar?.description.orEmpty(),
+                    tags = sidecar?.tags ?: emptyList(),
+                    pubDate = sidecar?.pubDate.orEmpty(),
+                    updateDate = sidecar?.updateDate.orEmpty(),
+                    likes = sidecar?.likes.orEmpty(),
+                    views = sidecar?.views.orEmpty(),
                 )
             } else {
                 // Ensure any on-disk chapter not yet recorded in episodes is recovered too
@@ -485,6 +569,8 @@ class DownloadManager private constructor(private val context: Context) {
                 put("title", ep.title)
             })
         }
+        val tagArr = JSONArray()
+        comic.tags.forEach { tagArr.put(it) }
         return JSONObject().apply {
             put("albumId", comic.albumId)
             put("title", comic.title)
@@ -493,6 +579,12 @@ class DownloadManager private constructor(private val context: Context) {
             put("episodes", epArr)
             put("downloadDate", comic.downloadDate)
             put("totalImages", comic.totalImages)
+            put("description", comic.description)
+            put("tags", tagArr)
+            put("pubDate", comic.pubDate)
+            put("updateDate", comic.updateDate)
+            put("likes", comic.likes)
+            put("views", comic.views)
         }
     }
 
@@ -510,6 +602,12 @@ class DownloadManager private constructor(private val context: Context) {
                     Episode(eid, ep.optString("index"), ep.optString("title"))
                 }
             } else emptyList()
+            val tagArr = json.optJSONArray("tags")
+            val tags = if (tagArr != null) {
+                (0 until tagArr.length()).mapNotNull { j ->
+                    tagArr.optString(j).trim().takeIf { it.isNotEmpty() }
+                }
+            } else emptyList()
             DownloadedComic(
                 albumId = json.optString("albumId", albumDir.name),
                 title = json.optString("title"),
@@ -518,6 +616,12 @@ class DownloadManager private constructor(private val context: Context) {
                 episodes = episodes,
                 downloadDate = json.optLong("downloadDate"),
                 totalImages = json.optInt("totalImages"),
+                description = json.optString("description"),
+                tags = tags,
+                pubDate = json.optString("pubDate"),
+                updateDate = json.optString("updateDate"),
+                likes = json.optString("likes"),
+                views = json.optString("views"),
             )
         } catch (_: Exception) {
             null

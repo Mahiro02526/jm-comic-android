@@ -45,6 +45,7 @@ import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
@@ -112,11 +113,51 @@ fun HomeScreen(
     }
     var showPageJumpDialog by remember { mutableStateOf(false) }
 
+    val headerCount = remember(showFilters, searchMode, state.hasSearched, state.category, state.isSearchQuery, state.startPage) {
+        val prevBanner = if (state.startPage > 1) 1 else 0
+        val base = when {
+            searchMode && state.hasSearched -> 4
+            searchMode -> 1
+            showFilters -> if (state.category != "0" && !state.isSearchQuery) 5 else 4
+            else -> 1
+        }
+        base + prevBanner
+    }
+
+    // Compute live visible page as the user scrolls up/down through loaded pages
+    val visiblePage by remember(state.startPage, state.page, state.isMultiTag, headerCount) {
+        derivedStateOf {
+            if (state.page <= state.startPage) {
+                state.startPage
+            } else {
+                val perPage = if (state.isMultiTag) 24 else 80
+                val itemIdx = (gridState.firstVisibleItemIndex - headerCount).coerceAtLeast(0)
+                (state.startPage + itemIdx / perPage).coerceIn(state.startPage, state.page)
+            }
+        }
+    }
+
     // Remember last browsed page on main Home screen for 1-tap resume in Jump dialog
     val isMainHome = !searchMode && onBack == null && showFilters
-    LaunchedEffect(state.page, isMainHome) {
-        if (isMainHome && state.page > 1) {
-            AppSettings.lastHomePage = state.page
+    LaunchedEffect(visiblePage, isMainHome) {
+        if (isMainHome && visiblePage > 1) {
+            AppSettings.lastHomePage = visiblePage
+        }
+    }
+
+    // Scroll cleanly to top once jumped page finishes loading
+    LaunchedEffect(state.jumpVersion) {
+        if (state.jumpVersion > 0) {
+            gridState.scrollToItem(0)
+        }
+    }
+
+    // Surface clamp/jump feedback toast if any
+    LaunchedEffect(state.jumpNotice) {
+        val notice = state.jumpNotice
+        if (!notice.isNullOrBlank()) {
+            Toast.makeText(context, notice, Toast.LENGTH_SHORT).show()
+            viewModel.clearJumpNotice()
         }
     }
 
@@ -134,16 +175,6 @@ fun HomeScreen(
         }
     }
 
-    val headerCount = remember(showFilters, searchMode, state.hasSearched, state.category, state.isSearchQuery, state.startPage) {
-        val prevBanner = if (state.startPage > 1) 1 else 0
-        val base = when {
-            searchMode && state.hasSearched -> 4
-            searchMode -> 1
-            showFilters -> if (state.category != "0" && !state.isSearchQuery) 5 else 4
-            else -> 1
-        }
-        base + prevBanner
-    }
     val coverUrls = remember(state.items) { state.items.map { it.coverUrl } }
     PreloadCovers(
         gridState = gridState,
@@ -162,15 +193,17 @@ fun HomeScreen(
 
     val canJumpPage = !searchMode || state.hasSearched
 
-    val shouldLoadMore by remember {
+    val shouldLoadMore by remember(headerCount) {
         derivedStateOf {
-            if (state.items.isEmpty() || state.isLoading || state.isLoadingMore || !state.hasMore) {
+            if (state.items.size < 8 || state.isLoading || state.isLoadingMore || !state.hasMore) {
                 false
             } else {
                 val layoutInfo = gridState.layoutInfo
-                val lastVisibleIndex = layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0
+                val lastVisibleIndex = layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: -1
                 val totalItems = layoutInfo.totalItemsCount
-                lastVisibleIndex >= totalItems - 8
+                totalItems > headerCount &&
+                    lastVisibleIndex >= headerCount &&
+                    lastVisibleIndex >= totalItems - 6
             }
         }
     }
@@ -542,15 +575,51 @@ fun HomeScreen(
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                         Spacer(modifier = Modifier.height(12.dp))
-                        Button(onClick = { viewModel.loadComics() }) {
-                            Text("重试")
+                        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                            Button(onClick = { viewModel.loadComics(state.startPage, bypassCache = true) }) {
+                                Text("重试")
+                            }
+                            if (state.startPage > 1) {
+                                OutlinedButton(onClick = { viewModel.jumpToPage(1) }) {
+                                    Text("回到第 1 页")
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // --- Empty jumped page recovery (non-search mode or search mode on page > 1) ---
+            if (!state.isLoading && state.items.isEmpty() && state.error == null && state.startPage > 1 && (!searchMode || state.hasSearched)) {
+                item(span = { GridItemSpan(maxLineSpan) }) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(220.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.Center,
+                    ) {
+                        Text(
+                            text = "第 ${state.startPage} 页没有更多内容",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            textAlign = TextAlign.Center,
+                        )
+                        Spacer(modifier = Modifier.height(12.dp))
+                        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                            Button(onClick = { viewModel.jumpToPage(1) }) {
+                                Text("回到第 1 页")
+                            }
+                            OutlinedButton(onClick = { showPageJumpDialog = true }) {
+                                Text("重新跳转")
+                            }
                         }
                     }
                 }
             }
 
             // --- Search landing state: Search History + Must-Watch of the Week ---
-            if (searchMode && !state.isLoading && state.items.isEmpty() && state.error == null) {
+            if (searchMode && !state.isLoading && state.items.isEmpty() && state.error == null && state.startPage == 1) {
                 if (state.hasSearched) {
                     item(span = { GridItemSpan(maxLineSpan) }) {
                         Box(
@@ -824,10 +893,12 @@ fun HomeScreen(
                 horizontalAlignment = Alignment.End,
                 verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
-                if (canJumpPage && !state.isLoading && state.items.isNotEmpty()) {
+                if (canJumpPage) {
                     PageJumpPill(
                         startPage = state.startPage,
                         currentPage = state.page,
+                        visiblePage = visiblePage,
+                        isLoading = state.isLoading,
                         onClick = { showPageJumpDialog = true },
                     )
                 }
@@ -845,11 +916,11 @@ fun HomeScreen(
         PageJumpDialog(
             startPage = state.startPage,
             currentPage = state.page,
+            visiblePage = visiblePage,
             estimatedTotalPages = state.estimatedTotalPages,
             lastSavedPage = if (isMainHome) AppSettings.lastHomePage else 0,
             onJump = { target ->
                 viewModel.jumpToPage(target)
-                scope.launch { gridState.scrollToItem(0) }
             },
             onDismiss = { showPageJumpDialog = false },
         )

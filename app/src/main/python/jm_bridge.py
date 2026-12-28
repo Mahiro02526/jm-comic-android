@@ -797,9 +797,10 @@ def get_album_comments(payload: dict) -> str:
         })
 
 
-_MULTI_SEARCH_CACHE = {}  # {cache_key: (expires_ts, fetched_depth, has_more_upstream, items_list)}
+_MULTI_SEARCH_CACHE = {}  # {cache_key: dict(expires, depth, has_more_up, inc_pages, exc_ids, inc_has_more, inc_main_tags, items)}
 _MULTI_SEARCH_LOCK = threading.Lock()
 _MULTI_SEARCH_PAGE_SIZE = 24
+_MULTI_SEARCH_MAX_DEPTH = 12
 
 
 def _is_cjk_tag_token(token: str) -> bool:
@@ -919,7 +920,9 @@ def _search_multi_tag(
     month,
     requested_main_tag,
 ):
-    """Accurate multi-tag AND intersection + NOT exclusion search with parallel fetching & TTL caching."""
+    """Accurate multi-tag AND intersection + NOT exclusion search with 2D parallel fetching,
+    incremental depth caching, and out-of-range page clamping.
+    """
     import time
     from concurrent.futures import ThreadPoolExecutor
 
@@ -936,116 +939,153 @@ def _search_multi_tag(
     )
 
     needed_count = page * _MULTI_SEARCH_PAGE_SIZE
+    prev_state = None
     with _MULTI_SEARCH_LOCK:
         cached = _MULTI_SEARCH_CACHE.get(cache_key)
-        if cached and cached[0] > now:
-            _, cached_depth, has_more_up, cached_items = cached
-            if len(cached_items) >= needed_count or not has_more_up or cached_depth >= 6:
-                start = (page - 1) * _MULTI_SEARCH_PAGE_SIZE
+        if cached and cached["expires"] > now:
+            prev_state = cached
+            cached_items = cached["items"]
+            cached_depth = cached["depth"]
+            has_more_up = cached["has_more_up"]
+            if len(cached_items) >= needed_count or not has_more_up or cached_depth >= _MULTI_SEARCH_MAX_DEPTH:
+                max_page = max(1, (len(cached_items) + _MULTI_SEARCH_PAGE_SIZE - 1) // _MULTI_SEARCH_PAGE_SIZE)
+                actual_page = min(page, max_page) if cached_items else page
+                start = (actual_page - 1) * _MULTI_SEARCH_PAGE_SIZE
                 slice_items = cached_items[start:start + _MULTI_SEARCH_PAGE_SIZE]
-                return {
+                resp = {
                     "ok": True,
                     "items": slice_items,
                     "raw_count": len(slice_items),
                     "total": len(cached_items),
-                    "page": page,
+                    "page": actual_page,
+                    "max_page": max_page,
                     "single": False,
                     "multi_tag": True,
                 }
+                if cached_items and actual_page != page:
+                    resp["clamped_page"] = actual_page
+                return resp
 
-    # Fetch 3 upstream pages per tag on first pass (or 6 if paginating deeper)
-    target_depth = 3 if page <= 2 else 6
     tag_main = 3 if requested_main_tag in (0, 3) else requested_main_tag
+    # Scale upstream depth smoothly with requested page (up to 12 pages per tag),
+    # and fetch ONLY the delta pages beyond any already-cached depth.
+    target_depth = min(_MULTI_SEARCH_MAX_DEPTH, max(3, page + 2))
 
-    def fetch_token_pages(token: str, pages_to_fetch: int, primary_main_tag: int):
-        """Fetch pages 1..pages_to_fetch for a single tag; fallback to main_tag=0 if tag mode returns 0."""
-        ordered_map = {}  # aid -> (rank_index, info_dict)
-        has_more = False
-        rank = 0
-        active_mt = primary_main_tag
+    if prev_state is not None:
+        prev_depth = prev_state["depth"]
+        inc_pages = [dict(p) for p in prev_state["inc_pages"]]
+        inc_has_more = list(prev_state["inc_has_more"])
+        inc_main_tags = list(prev_state["inc_main_tags"])
+        exc_ids = set(prev_state["exc_ids"])
+    else:
+        prev_depth = 0
+        inc_pages = [{} for _ in include_tokens]
+        inc_has_more = [True for _ in include_tokens]
+        inc_main_tags = [tag_main for _ in include_tokens]
+        exc_ids = set()
 
-        for pg in range(1, pages_to_fetch + 1):
-            try:
-                res = _call_api(
-                    lambda c, q=token, p=pg, mt=active_mt: _exec_single_search(
-                        c, q, p, mt, order_by, time_range, category, year, month
-                    )
+    def fetch_one_page(token: str, pg: int, mt: int):
+        try:
+            res = _call_api(
+                lambda c, q=token, p=pg, m=mt: _exec_single_search(
+                    c, q, p, m, order_by, time_range, category, year, month
                 )
-            except Exception:
-                break
+            )
+            return list(getattr(res, "content", []) or [])
+        except Exception:
+            return []
 
-            entries = list(getattr(res, "content", []) or [])
-            # If page 1 in strict tag mode (main_tag=3) returned nothing, retry once in site mode (main_tag=0)
-            if pg == 1 and not entries and active_mt == 3:
-                active_mt = 0
+    pages_to_fetch = list(range(prev_depth + 1, target_depth + 1))
+    if pages_to_fetch:
+        tasks = []
+        for idx, tok in enumerate(include_tokens):
+            if not inc_has_more[idx]:
+                continue
+            for pg in pages_to_fetch:
+                tasks.append(("inc", idx, tok, pg, inc_main_tags[idx]))
+        if prev_depth == 0:
+            for tok in exclude_tokens:
+                for pg in (1, 2):
+                    tasks.append(("exc", -1, tok, pg, 3))
+
+        max_workers = min(8, max(1, len(tasks)))
+        results = {}
+        with ThreadPoolExecutor(max_workers=max_workers) as pool:
+            fut_map = {
+                pool.submit(fetch_one_page, tok, pg, mt): (kind, idx, tok, pg, mt)
+                for (kind, idx, tok, pg, mt) in tasks
+            }
+            for fut, meta in fut_map.items():
                 try:
-                    res = _call_api(
-                        lambda c, q=token, p=1: _exec_single_search(
-                            c, q, p, 0, order_by, time_range, category, year, month
-                        )
-                    )
-                    entries = list(getattr(res, "content", []) or [])
+                    results[meta] = fut.result()
                 except Exception:
-                    break
+                    results[meta] = []
 
-            if not entries:
-                has_more = False
-                break
+        # Fallback: if page 1 of an include token returned 0 in strict tag mode (3),
+        # retry pages_to_fetch for that token in parallel using site mode (0).
+        retry_tasks = []
+        for idx, tok in enumerate(include_tokens):
+            if prev_depth == 0 and inc_main_tags[idx] == 3:
+                p1 = results.get(("inc", idx, tok, 1, 3), [])
+                if not p1:
+                    inc_main_tags[idx] = 0
+                    for pg in pages_to_fetch:
+                        retry_tasks.append(("inc", idx, tok, pg, 0))
+        if retry_tasks:
+            with ThreadPoolExecutor(max_workers=min(8, len(retry_tasks))) as pool:
+                fut_map = {
+                    pool.submit(fetch_one_page, tok, pg, mt): (kind, idx, tok, pg, mt)
+                    for (kind, idx, tok, pg, mt) in retry_tasks
+                }
+                for fut, meta in fut_map.items():
+                    try:
+                        results[meta] = fut.result()
+                    except Exception:
+                        results[meta] = []
 
-            for aid, info in entries:
+        for idx, tok in enumerate(include_tokens):
+            if not inc_has_more[idx]:
+                continue
+            mt = inc_main_tags[idx]
+            for pg in pages_to_fetch:
+                entries = results.get(("inc", idx, tok, pg, mt), [])
+                inc_pages[idx][pg] = entries
+                if len(entries) < 20:
+                    inc_has_more[idx] = False
+
+        if prev_depth == 0:
+            for tok in exclude_tokens:
+                for pg in (1, 2):
+                    for aid, _ in results.get(("exc", -1, tok, pg, 3), []):
+                        exc_ids.add(str(aid))
+
+    # Build ordered rank maps per include token from all fetched pages 1..target_depth
+    inc_maps = []
+    for idx in range(len(include_tokens)):
+        ordered_map = {}
+        rank = 0
+        for pg in sorted(inc_pages[idx].keys()):
+            for aid, info in inc_pages[idx][pg]:
                 aid_str = str(aid)
                 if aid_str not in ordered_map:
                     ordered_map[aid_str] = (rank, info)
                     rank += 1
-            # JM returns ~80 items/page on mobile API; if fewer than 20, likely last page
-            has_more = len(entries) >= 20
-
-        return ordered_map, has_more
-
-    inc_maps = [None] * len(include_tokens)
-    inc_has_more = [False] * len(include_tokens)
-    exc_ids = set()
-
-    max_workers = min(6, len(include_tokens) + len(exclude_tokens))
-    with ThreadPoolExecutor(max_workers=max(1, max_workers)) as pool:
-        inc_futures = [
-            pool.submit(fetch_token_pages, tok, target_depth, tag_main)
-            for tok in include_tokens
-        ]
-        exc_futures = [
-            pool.submit(fetch_token_pages, tok, 2, 3)
-            for tok in exclude_tokens
-        ]
-        for idx, fut in enumerate(inc_futures):
-            try:
-                m, hm = fut.result()
-                inc_maps[idx] = m
-                inc_has_more[idx] = hm
-            except Exception:
-                inc_maps[idx] = {}
-        for fut in exc_futures:
-            try:
-                m, _ = fut.result()
-                exc_ids.update(m.keys())
-            except Exception:
-                pass
+        inc_maps.append(ordered_map)
 
     # Compute strict mathematical intersection across ALL include tags
-    non_empty_maps = [m for m in inc_maps if m is not None]
-    if not non_empty_maps:
+    if not inc_maps:
         intersected_items = []
     else:
-        common_ids = set(non_empty_maps[0].keys())
-        for m in non_empty_maps[1:]:
+        common_ids = set(inc_maps[0].keys())
+        for m in inc_maps[1:]:
             common_ids &= set(m.keys())
         common_ids -= exc_ids
 
-        # Also exclude items whose title explicitly contains an excluded keyword
         exc_lower = [e.lower() for e in exclude_tokens]
         scored = []
         for aid_str in common_ids:
-            rank_sum = sum(m[aid_str][0] for m in non_empty_maps)
-            info = non_empty_maps[0][aid_str][1]
+            rank_sum = sum(m[aid_str][0] for m in inc_maps)
+            info = inc_maps[0][aid_str][1]
             title_l = str(info.get("name", "") if isinstance(info, dict) else "").lower()
             if exc_lower and any(ex in title_l for ex in exc_lower):
                 continue
@@ -1056,25 +1096,40 @@ def _search_multi_tag(
         scored.sort(key=lambda x: x[0])
         intersected_items = [_serialize_content_item(aid_str, info) for _, aid_str, info in scored]
 
-    has_more_up = all(inc_has_more) and target_depth < 6
+    new_depth = max(prev_depth, target_depth)
+    has_more_up = all(inc_has_more) and new_depth < _MULTI_SEARCH_MAX_DEPTH
     with _MULTI_SEARCH_LOCK:
-        # Cap cache size to 16 entries
         if len(_MULTI_SEARCH_CACHE) >= 16:
-            oldest_k = min(_MULTI_SEARCH_CACHE.items(), key=lambda kv: kv[1][0])[0]
+            oldest_k = min(_MULTI_SEARCH_CACHE.items(), key=lambda kv: kv[1]["expires"])[0]
             _MULTI_SEARCH_CACHE.pop(oldest_k, None)
-        _MULTI_SEARCH_CACHE[cache_key] = (now + 180.0, target_depth, has_more_up, intersected_items)
+        _MULTI_SEARCH_CACHE[cache_key] = {
+            "expires": now + 240.0,
+            "depth": new_depth,
+            "has_more_up": has_more_up,
+            "inc_pages": inc_pages,
+            "inc_has_more": inc_has_more,
+            "inc_main_tags": inc_main_tags,
+            "exc_ids": exc_ids,
+            "items": intersected_items,
+        }
 
-    start = (page - 1) * _MULTI_SEARCH_PAGE_SIZE
+    max_page = max(1, (len(intersected_items) + _MULTI_SEARCH_PAGE_SIZE - 1) // _MULTI_SEARCH_PAGE_SIZE)
+    actual_page = min(page, max_page) if intersected_items else page
+    start = (actual_page - 1) * _MULTI_SEARCH_PAGE_SIZE
     slice_items = intersected_items[start:start + _MULTI_SEARCH_PAGE_SIZE]
-    return {
+    resp = {
         "ok": True,
         "items": slice_items,
         "raw_count": len(slice_items),
         "total": len(intersected_items),
-        "page": page,
+        "page": actual_page,
+        "max_page": max_page,
         "single": False,
         "multi_tag": True,
     }
+    if intersected_items and actual_page != page:
+        resp["clamped_page"] = actual_page
+    return resp
 
 
 def search(payload: dict) -> str:
